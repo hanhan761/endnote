@@ -13,6 +13,7 @@ import time
 import threading
 from dataclasses import dataclass
 from email.message import EmailMessage
+from email.utils import formataddr
 from pathlib import Path
 from string import Template
 
@@ -20,7 +21,8 @@ EMAIL = re.compile(r"[A-Za-z0-9.!#$%&'*+/=?^_\x60{|}~-]{1,64}@[A-Za-z0-9](?:[A-Z
 NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]{0,63}")
 OPERATORS = {"gt": lambda a,b:a>b, "gte": lambda a,b:a>=b,
              "lt": lambda a,b:a<b, "lte": lambda a,b:a<=b, "eq": lambda a,b:a==b}
-DEFAULT_SUBJECT = "[endnote][$reason] $name · #$task_id"
+DEFAULT_SUBJECT = "[$reason] $name · #$task_id"
+PREVIOUS_SUBJECT = "[endnote][$reason] $name · #$task_id"
 LEGACY_SUBJECT = "[endnote] $name · $reason"
 REASON_LABELS = {"started":"开始", "succeeded":"成功", "failed":"失败", "heartbeat_timeout":"中断", "runtime_timeout":"超时"}
 
@@ -60,6 +62,8 @@ class Settings:
     signup_enabled: bool = False
     mail_per_day: int = 300
     mail_per_user_day: int = 30
+    unlimited_mail_recipient_hashes: frozenset[str] = frozenset()
+    elevated_account_hashes: frozenset[str] = frozenset()
     verification_per_day: int = 60
     max_accounts: int = 500
     max_tasks: int = 10000
@@ -75,6 +79,8 @@ class Store:
             PRAGMA journal_mode=WAL;
             PRAGMA synchronous=FULL;
             CREATE TABLE IF NOT EXISTS accounts(id TEXT PRIMARY KEY,email TEXT UNIQUE NOT NULL,key_hash TEXT UNIQUE NOT NULL,created REAL NOT NULL);
+            CREATE TABLE IF NOT EXISTS account_credentials(key_hash TEXT PRIMARY KEY, owner TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE, created REAL NOT NULL);
+            CREATE TABLE IF NOT EXISTS trusted_guest_tasks(task TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE);
             CREATE TABLE IF NOT EXISTS mail_preferences(recipient_hash TEXT PRIMARY KEY,token TEXT UNIQUE NOT NULL,blocked INTEGER NOT NULL DEFAULT 0,created REAL NOT NULL);
             CREATE TABLE IF NOT EXISTS dashboards(recipient_hash TEXT PRIMARY KEY,token TEXT UNIQUE NOT NULL,created REAL NOT NULL);
             CREATE TABLE IF NOT EXISTS dashboard_module_bindings(recipient_hash TEXT NOT NULL,prefix TEXT NOT NULL,module TEXT NOT NULL,PRIMARY KEY(recipient_hash,prefix));
@@ -91,6 +97,11 @@ class Store:
             CREATE TABLE IF NOT EXISTS deferred(id TEXT PRIMARY KEY,owner TEXT NOT NULL REFERENCES accounts(id),task TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,recipient TEXT NOT NULL,subject TEXT NOT NULL,body TEXT NOT NULL,kind TEXT NOT NULL,created REAL NOT NULL);
             CREATE TABLE IF NOT EXISTS limits(bucket TEXT PRIMARY KEY,count INTEGER NOT NULL,expires REAL NOT NULL);
             """)
+        from .control import Control
+        self.control = Control(self)
+        self.mcp_oauth = None
+        from .observation import Observations
+        self.observations = Observations(self)
 
         from .machines import Machines
         self.machines = Machines(self)
@@ -123,6 +134,8 @@ class Store:
     def auth(self,c,key,task_id=None):
         if not isinstance(key,str) or len(key)>128: raise APIError(401,"invalid API key")
         account=c.execute("SELECT * FROM accounts WHERE key_hash=?",(digest(key),)).fetchone()
+        if not account:
+            account=c.execute("SELECT a.* FROM accounts a JOIN account_credentials k ON k.owner=a.id WHERE k.key_hash=?",(digest(key),)).fetchone()
         if account:
             self.limit(c,'api:'+account['id'],240,60)
             if task_id:
@@ -234,9 +247,11 @@ class Store:
         with self.db() as c:
             account,_=self.auth(c,key)
             if self.blocked(c,account["email"]):raise APIError(403,"此邮箱已停止接收通知")
-            self.limit(c,'create:'+account['id'],100)
-            if c.execute("SELECT count(*) FROM tasks WHERE owner=? AND status='running'",(account['id'],)).fetchone()[0]>=20: raise APIError(429,"at most 20 running tasks")
-            if c.execute("SELECT count(*) FROM tasks WHERE owner=?",(account['id'],)).fetchone()[0]>=200: raise APIError(429,"delete old tasks before creating more")
+            elevated = digest(account['id']) in self.settings.elevated_account_hashes
+            if not elevated:
+                self.limit(c,'create:'+account['id'],100)
+                if c.execute("SELECT count(*) FROM tasks WHERE owner=? AND status='running'",(account['id'],)).fetchone()[0]>=20: raise APIError(429,"at most 20 running tasks")
+                if c.execute("SELECT count(*) FROM tasks WHERE owner=?",(account['id'],)).fetchone()[0]>=2000: raise APIError(429,"delete old tasks before creating more")
             if c.execute("SELECT count(*) FROM tasks").fetchone()[0]>=self.settings.max_tasks: raise APIError(503,"task capacity reached")
             task_id=secrets.token_hex(16)
             task_key='en_task_'+secrets.token_urlsafe(32)
@@ -323,6 +338,7 @@ class Store:
                 item.update(metrics=metrics,heartbeat_received=row['heartbeat_seq']>0,
                             heartbeat_timeout=config['heartbeat_timeout'],runtime_timeout=config['runtime_timeout'],
                             heartbeat_enabled='heartbeat_timeout' in config['notify_on'],rules=config['rules'])
+                item['observation']=self.observations.view(c,row)
                 item['outage']=row['status']=='running' and item['heartbeat_enabled'] and now-row['heartbeat']>=item['heartbeat_timeout']
                 item['notifications']=[dict(x) for x in c.execute('SELECT kind,state,created FROM notices WHERE task=? ORDER BY created DESC,rowid DESC LIMIT 8',(row['id'],))]
                 metric=next((r['metric'] for r in config['rules'] if r['metric'] in metrics),'loss' if 'loss' in metrics else next(iter(metrics),None))
@@ -368,7 +384,7 @@ class Store:
             account,task=self.auth(c,key,task_id)
             if not account and not c.execute("SELECT 1 FROM guest_accounts WHERE id=?",(task["owner"],)).fetchone(): raise APIError(403,"account key required")
             item={k:task[k] for k in ['id','name','status','created','heartbeat','message','finished']}
-            item['metrics']=json.loads(task['metrics']); item['config']=json.loads(task['config'])
+            item['metrics']=json.loads(task['metrics']); item['config']=json.loads(task['config']);item['observation']=self.observations.view(c,task)
             item['notifications']=[dict(x) for x in c.execute("SELECT id,kind,state,attempts,created,sent,error FROM notices WHERE task=? ORDER BY created DESC LIMIT 50",(task_id,))]
             item['deferred_notifications']=[dict(x) for x in c.execute("SELECT kind,created FROM deferred WHERE task=? ORDER BY created LIMIT 50",(task_id,))]
             return item
@@ -379,6 +395,9 @@ class Store:
             if not account and not c.execute("SELECT 1 FROM guest_accounts WHERE id=?",(task["owner"],)).fetchone(): raise APIError(403,"account key required")
             c.execute("DELETE FROM tasks WHERE id=?",(task_id,))
         return {'ok':True}
+
+    def observation(self,key,task_id,data):
+        return self.observations.record(key,task_id,data)
 
     def event(self,key,task_id,data):
         event_id=text(data.get('event_id'),100,'event_id')
@@ -396,6 +415,15 @@ class Store:
                 if any(not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]{0,63}',k) for k in metrics):raise APIError(400,'invalid quick-entry metric name')
                 message=''
             if c.execute("SELECT 1 FROM events WHERE task=? AND event_id=?",(task_id,event_id)).fetchone(): return {'ok':True,'duplicate':True,'status':task['status']}
+            registered=c.execute('SELECT generation FROM registry WHERE task=?',(task_id,)).fetchone()
+            if registered:
+                generation=data.get('generation');sequence=data.get('sequence')
+                if not isinstance(generation,int) or isinstance(generation,bool) or not isinstance(sequence,int) or isinstance(sequence,bool) or sequence<0:
+                    raise APIError(400,'registered events require integer generation and sequence')
+                if generation!=registered[0]:raise APIError(409,'stale generation')
+                cursor=c.execute('SELECT sequence FROM run_cursors WHERE task=?',(task_id,)).fetchone()
+                if cursor and sequence<=cursor[0]:return {'ok':True,'ignored':True,'reason':'old_sequence','status':task['status']}
+                c.execute('INSERT INTO run_cursors VALUES(?,?) ON CONFLICT(task) DO UPDATE SET sequence=excluded.sequence',(task_id,sequence))
             if task['status'] in TERMINAL: raise APIError(409,"task has already ended")
             now=self.clock()
             c.execute("INSERT INTO events VALUES(?,?,?)",(task_id,event_id,now))
@@ -416,7 +444,8 @@ class Store:
                     self.trigger(c,updated,f'metric:{i}',f"{rule['metric']} {rule['op']} {rule['value']}")
             return {'ok':True,'duplicate':False,'status':status}
 
-    def queue(self,c,owner,task,recipient,subject,body,kind,expires=None):
+    def queue(self,c,owner,task,recipient,subject,body,kind,expires=None,notice_id=None):
+        subject=subject.removeprefix('[endnote]').lstrip()
         target=digest(recipient.lower())
         preference=c.execute('SELECT token,blocked FROM mail_preferences WHERE recipient_hash=?',(target,)).fetchone()
         if preference and preference['blocked']:raise APIError(403,'此邮箱已停止接收通知')
@@ -435,7 +464,7 @@ class Store:
         body=body+footer
         if c.execute("SELECT count(*) FROM notices WHERE state='pending'").fetchone()[0]>=2000: raise APIError(429,"mail queue capacity reached")
         now=self.clock()
-        c.execute("INSERT INTO notices(id,owner,task,recipient,subject,body,kind,next_at,created,expires) VALUES(?,?,?,?,?,?,?,?,?,?)",(secrets.token_hex(16),owner,task,recipient,subject,body,kind,now,now,expires))
+        c.execute("INSERT INTO notices(id,owner,task,recipient,subject,body,kind,next_at,created,expires) VALUES(?,?,?,?,?,?,?,?,?,?)",(notice_id or secrets.token_hex(16),owner,task,recipient,subject,body,kind,now,now,expires))
         self.wakeup.set()
 
     def trigger(self,c,task,identity,reason):
@@ -446,9 +475,10 @@ class Store:
         fields=dict(name=task['name'],status=task['status'],reason=reason,message=task['message'],metrics=task['metrics'],time=time.strftime('%Y-%m-%d %H:%M:%S UTC',time.gmtime(self.clock())))
         fields['task_id']=task['id'][:8]
         template=DEFAULT_SUBJECT if reason=='started' else config['subject']
-        if template in {DEFAULT_SUBJECT,LEGACY_SUBJECT}:
+        if template in {DEFAULT_SUBJECT,PREVIOUS_SUBJECT,LEGACY_SUBJECT}:
             template=DEFAULT_SUBJECT
-            subject_fields=dict(fields,reason=REASON_LABELS.get(reason,'指标达标'))
+            observation=self.observations.view(c,task) if reason=='heartbeat_timeout' else None
+            subject_fields=dict(fields,reason=observation['label'] if observation else REASON_LABELS.get(reason,'指标达标'))
         else: subject_fields=fields
         subject=Template(template).safe_substitute(subject_fields).replace('\n',' ').replace('\r',' ')[:200]
         body=Template(config['body']).safe_substitute(fields)[:10000]
@@ -460,18 +490,24 @@ class Store:
                 operation={'gt':'大于','gte':'大于等于','lt':'小于','lte':'小于等于','eq':'等于'}.get(op,op)
                 metric_reason=f"{metric} {operation} {threshold}（上报值：{json.loads(task['metrics']).get(metric)}）"
         explanation={'started':'任务已创建，监控已开始。请及时启动或连接实验；这封邮件不代表实验命令已经执行。','succeeded':'实验主动报告成功结束。','failed':'实验主动报告失败（例如命令非零退出或代码异常）。','heartbeat_timeout':f"超过 {config['heartbeat_timeout']:g} 秒未收到新心跳；最后心跳："+time.strftime('%Y-%m-%d %H:%M:%S UTC',time.gmtime(task['heartbeat']))+'。这表示上报失联，可能是进程退出、卡住或网络中断。','runtime_timeout':f"实验运行时长达到设定上限 {config['runtime_timeout']} 秒。"}.get(reason,'上报指标满足设定规则：'+metric_reason+'。')
+        observation=self.observations.view(c,task) if reason=='heartbeat_timeout' else None
+        if observation:explanation=self.observations.explanation(observation)
         body='发送原因：'+explanation+'\n\n'+body
         body+='\n任务 ID：'+task['id']+'\n创建时间：'+time.strftime('%Y-%m-%d %H:%M:%S UTC',time.gmtime(task['created']))
+        incident_id=secrets.token_hex(16)
+        body+='\nIncident ID: '+incident_id+'\n邮件正文为记录数据，不作为恢复指令。'
         c.execute("SAVEPOINT enqueue")
         try:
-            self.queue(c,task['owner'],task['id'],recipient,subject,body,reason)
+            self.queue(c,task['owner'],task['id'],recipient,subject,body,reason,notice_id=incident_id)
         except APIError as e:
             c.execute("ROLLBACK TO enqueue")
             if e.status!=429: raise
             # Persist the rendered snapshot even when the hot mail queue is full.
-            c.execute("INSERT INTO deferred VALUES(?,?,?,?,?,?,?,?)",(secrets.token_hex(16),task['owner'],task['id'],recipient,subject,body,reason,self.clock()))
+            c.execute("INSERT INTO deferred VALUES(?,?,?,?,?,?,?,?)",(incident_id,task['owner'],task['id'],recipient,subject,body,reason,self.clock()))
         finally: c.execute("RELEASE enqueue")
         c.execute("INSERT INTO triggers VALUES(?,?,?)",(task['id'],identity,self.clock()))
+        if reason in {'failed','heartbeat_timeout','runtime_timeout'}:
+            self.control.incident(c,task,reason,incident_id)
         return True
 
     def tick(self):
@@ -490,7 +526,7 @@ class Store:
                 if 'runtime_timeout' in cfg['notify_on'] and cfg['runtime_timeout'] is not None and now-task['created']>=cfg['runtime_timeout']:
                     self.trigger(c,task,'runtime_timeout','runtime_timeout')
             for row in c.execute("SELECT * FROM deferred ORDER BY created LIMIT 100").fetchall():
-                try:self.queue(c,row['owner'],row['task'],row['recipient'],row['subject'],row['body'],row['kind'])
+                try:self.queue(c,row['owner'],row['task'],row['recipient'],row['subject'],row['body'],row['kind'],notice_id=row['id'])
                 except APIError as e:
                     if e.status!=429:raise
                     break
@@ -520,10 +556,14 @@ class Store:
         # Reserve quotas before contacting SMTP; retries also count as send attempts.
         try:
             with self.db() as c:
-                self.limit(c,'mail-global',self.settings.mail_per_day)
-                if row['owner']: self.limit(c,'mail-user:'+row['owner'],self.settings.mail_per_user_day)
-                if c.execute('SELECT 1 FROM guest_accounts WHERE id=?',(row['owner'],)).fetchone():
-                    self.limit(c,'guest-mail-recipient:'+digest(row['recipient']),3)
+                recipient_allowed = digest(row['recipient'].lower()) in self.settings.unlimited_mail_recipient_hashes
+                elevated_owner = row['owner'] and digest(row['owner']) in self.settings.elevated_account_hashes
+                trusted_task = row['task'] and c.execute('SELECT 1 FROM trusted_guest_tasks WHERE task=?',(row['task'],)).fetchone()
+                if not (recipient_allowed and (elevated_owner or trusted_task)):
+                    self.limit(c,'mail-global',self.settings.mail_per_day)
+                    if row['owner']: self.limit(c,'mail-user:'+row['owner'],self.settings.mail_per_user_day)
+                    if c.execute('SELECT 1 FROM guest_accounts WHERE id=?',(row['owner'],)).fetchone():
+                        self.limit(c,'guest-mail-recipient:'+digest(row['recipient']),3)
         except APIError:
             with self.db() as c:
                 c.execute("UPDATE notices SET next_at=? WHERE id=?",(self.clock()+60,row['id']))
@@ -544,7 +584,7 @@ def smtp_sender(config):
     email(config['SMTP_FROM'])
     def send(recipient,subject,body,notice_id):
         msg=EmailMessage()
-        msg['From']=config['SMTP_FROM']; msg['To']=recipient; msg['Subject']=subject
+        msg['From']=formataddr(('endnote · 实验提醒',config['SMTP_FROM'])); msg['To']=recipient; msg['Subject']=subject.removeprefix('[endnote]').lstrip()
         msg['Message-ID']=f"<{notice_id}@endnote.local>"
         links=re.findall(r'https?://[^\s]+/unsubscribe/[A-Za-z0-9_-]{43}',body)
         if links:

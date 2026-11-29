@@ -1,0 +1,9 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>授权连接 · Endnote</title><link rel="stylesheet" href="../console.css"><link rel="stylesheet" href="authorize.css"><script defer src="authorize.js"></script></head>
+<body><main class="authorization"><nav><a href="../">endnote<span> / 授权连接</span></a><a href="../console">控制台</a></nav><header><div><p class="eyebrow">YOUR EXPERIMENTS, YOUR PERMISSION</p><h1>让 dot 接收实验异常</h1><p>使用已有 Endnote 身份确认一次，随后由连接自动续期。无需新建第三方账户。</p></div></header>
+<p id="notice" role="status" aria-live="polite">正在检查安全会话…</p>
+<section id="login" class="panel" hidden><h2>确认你的 Endnote 身份</h2><p>账户 key 仅交给本域验证，不会传给 ChatGPT。任务 key 和邮件看板链接不用于账户登录。</p>
+<form id="key-form"><label for="account-key">已有账户 key</label><input id="account-key" type="password" autocomplete="off" spellcheck="false" required><button type="submit">验证账户 key</button></form>
+<details><summary>使用已有账户的邮箱验证码</summary><p>只登录已有账户，不更换原账户 key，不按同邮箱合并 guest 任务。</p><form id="email-form"><label for="email">账户邮箱</label><input id="email" type="email" autocomplete="email" required><button type="submit">发送登录验证码</button></form><form id="code-form"><label for="code">邮件中的验证码</label><input id="code" autocomplete="one-time-code" required><button type="submit">验证并继续</button></form></details></section>
+<section id="consent" class="panel" hidden><h2>选择这次授权范围</h2><dl class="evidence"><dt>客户端 ID</dt><dd id="client"></dd><dt>返回地址</dt><dd id="redirect"></dd><dt>授权期限</dt><dd>最长 30 天；到期需再次确认。访问 token 短期有效并自动刷新。</dd></dl><p>只允许读取选定 run 和订阅异常；不会授权执行命令、修改实验或自动恢复。</p><h3>权限</h3><div id="scopes" class="choices"></div><h3>已登记的实验</h3><div id="runs" class="choices"></div><div class="actions"><button id="allow" type="button">允许选定范围</button><button id="deny" type="button" class="secondary">拒绝</button></div></section>
+<footer>签名投递被接收与 dot 实际处理分别记录。真实自动恢复默认关闭。</footer></main></body></html>

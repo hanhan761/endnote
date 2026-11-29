@@ -51,6 +51,20 @@ class Client:
     def experiment(self,name,heartbeat_timeout=300,heartbeat_interval=60,**config):
         return Experiment(self,name,heartbeat_timeout,heartbeat_interval,config)
 
+    def register_run(self,run_id,project,manifest=None,budget=0):
+        """Explicit registration only; this never starts or changes an experiment."""
+        return self.request('/v1/control/register',{'run_id':run_id,'project':project,'manifest':manifest or {},'budget':budget})
+
+    def report_registered_event(self,run_id,task_key,event_id,kind,generation,sequence,metrics=None,message=''):
+        """Caller persists sequence/event_id; retries preserve the same identity."""
+        return self.request('/v1/tasks/'+run_id+'/events',{'event_id':event_id,'type':kind,'generation':generation,'sequence':sequence,'metrics':metrics or {},'message':message},key=task_key,retries=3)
+
+    def run_status(self,run_id):
+        return self.request('/v1/control/'+run_id)
+
+    def run_logs(self,run_id):
+        return self.request('/v1/control/'+run_id+'/logs')
+
 class Experiment:
     def __init__(self,client,name,timeout,interval,config):
         if not 5<=interval<timeout/2: raise ValueError("heartbeat interval must be >=5 and less than half the timeout")

@@ -10,3 +10,17 @@ __pycache__/
 state/
 dist/
 .local/
+
+# Private build, deployment and verification artifacts
+.builddeps/
+delivery/
+evidence/
+*.log
+*.sqlite*
+credentials*.json
+preferences.json
+*-result.json
+findings.md
+progress.md
+task_plan.md
+node_modules/

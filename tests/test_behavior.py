@@ -48,12 +48,12 @@ class Behavior(unittest.TestCase):
             self.assertTrue(all(not x[0] for x in c.execute("SELECT body FROM notices WHERE kind='verification'")))
         with self.assertRaises(APIError): self.store.verify("a@example.com","wrong","1.2.3.4")
     def test_first_binding_sends_success_mail_once(self):
-        binding=[x for x in self.sent if x[1]=="[endnote] 邮箱绑定成功"]
+        binding=[x for x in self.sent if x[1]=="邮箱绑定成功"]
         self.assertEqual(len(binding),1)
         self.assertEqual(binding[0][0],"a@example.com")
         self.assertNotIn(self.key,binding[0][2])
         self.signup("a@example.com","1.2.3.4")
-        self.assertEqual(len([x for x in self.sent if x[1]=="[endnote] 邮箱绑定成功"]),1)
+        self.assertEqual(len([x for x in self.sent if x[1]=="邮箱绑定成功"]),1)
 
     def test_owner_console_enrollment_hash_only_and_one_test_mail(self):
         from scripts.enroll_owner import enroll_owner
@@ -301,13 +301,24 @@ class Behavior(unittest.TestCase):
         self.assertEqual(self.count(task),1)
         self.now+=61;self.store.tick();self.store.tick()
         self.assertEqual(self.count(task,"runtime_timeout"),1)
+    def test_previous_default_subject_still_uses_chinese_status(self):
+        task=self.task()
+        with self.store.db() as c:
+            cfg=json.loads(c.execute("SELECT config FROM tasks WHERE id=?",(task['id'],)).fetchone()[0])
+            cfg['subject']='[endnote][$reason] $name · #$task_id'
+            c.execute("UPDATE tasks SET config=? WHERE id=?",(json.dumps(cfg),task['id']))
+        self.event(task,'failed')
+        with self.store.db() as c:
+            title=c.execute("SELECT subject FROM notices WHERE task=?",(task['id'],)).fetchone()[0]
+        self.assertEqual(title,'[失败] test · #'+task['id'][:8])
+
     def test_mail_identifies_experiment_and_trigger_reason(self):
         for quick in [False,True]:
             task=self.store.quick_task({"email":"titles@example.com","name":"模型 seed42 第3次"},"7.7.7.7") if quick else self.store.create_task(self.key,{"name":"模型 seed42 第3次"})
             self.event(task,"succeeded")
             with self.store.db() as c:
                 row=c.execute("SELECT subject,body FROM notices WHERE task=? AND kind!='started'",(task["id"],)).fetchone()
-            self.assertEqual(row[0],"[endnote][成功] 模型 seed42 第3次 · #"+task["id"][:8])
+            self.assertEqual(row[0],"[成功] 模型 seed42 第3次 · #"+task["id"][:8])
             self.assertIn("发送原因：实验主动报告成功结束。",row[1])
             self.assertIn(task["id"],row[1])
             self.assertIn("创建时间：",row[1])

@@ -1,6 +1,7 @@
 # endnote
 
-Deploy only to the authorized 4090 target (workstation), never wenshanzhike-edge.
+Deploy only to an explicitly authorized target after verifying its identity.
+Never infer production access or a deployment target from this public repository.
 Use hidden noninteractive child processes on Windows. Build/test/package locally;
 production activates a checksum-verified immutable release.
 Never commit credentials, databases, logs, real recipient addresses, or populated env files.

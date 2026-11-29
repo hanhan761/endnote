@@ -1,0 +1,10 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow"><title>实验控制台 · endnote</title><link rel="icon" type="image/svg+xml" sizes="any" href="./favicon.svg?v=20261003"><link rel="stylesheet" href="console.css"><script src="console.js" defer></script></head><body><main>
+<nav><a class="brand" href="./"><b>en.</b> endnote</a><span>实验控制台</span><span id="connection" role="status">未连接</span></nav>
+<header><div><p class="eyebrow">EXPERIMENT OPERATIONS</p><h1>看清异常，掌握下一步。</h1><p>项目与 run 的状态、投递和恢复证据，集中查看。</p></div><div class="safety">真实自动恢复 <strong>关闭</strong><small>暂停仅阻止后续提交，不终止运行中的实验。</small></div></header>
+<form id="connect"><label for="credential">账户凭据</label><div class="connect-row"><input type="password" id="credential" autocomplete="off" placeholder="使用已有账户凭据，本页不保存" required><button id="connect-button">连接</button><button id="disconnect" type="button" class="secondary">断开</button></div></form>
+<div id="notice" role="status" aria-live="polite">尚未连接；不代表实验未运行。</div>
+<section id="summary" class="summary" aria-label="运行总览"></section>
+<section class="workspace"><div class="toolbar"><h2>项目 / Runs</h2><label><span class="sr-only">搜索项目或 run</span><input id="search" type="search" placeholder="搜索项目、名称或编号"></label><label><span class="sr-only">筛选状态</span><select id="filter"><option value="all">全部状态</option><option value="running">运行 / 待上报</option><option value="failed">失败</option><option value="paused">已暂停</option></select></label><button id="refresh" class="secondary">刷新</button></div><div id="runs" aria-live="polite"></div></section>
+<section class="legend"><h2>通知与处理</h2><p>邮件 sent = SMTP 接受。dot accepted = webhook 接收。实际 dot 处理仍需另行确认。未连接订阅时不会推断为成功。</p></section>
+<footer><span>仅展示登记的实验 · 日志限长并脱敏</span><span id="updated">尚未更新</span></footer>
+</main><dialog id="detail"><div class="detail-head"><h2 id="detail-title">异常时间线</h2><button id="close-detail" class="secondary">关闭</button></div><div id="detail-body"></div></dialog></body></html>

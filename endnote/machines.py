@@ -11,13 +11,17 @@ class Machines:
         with store.db() as c:
             c.execute('CREATE TABLE IF NOT EXISTS machines(id TEXT PRIMARY KEY,recipient_hash TEXT NOT NULL,name TEXT NOT NULL,key_hash TEXT UNIQUE NOT NULL,created REAL NOT NULL,received REAL,payload TEXT NOT NULL DEFAULT "{}",enabled INTEGER NOT NULL DEFAULT 1)')
             c.execute('CREATE INDEX IF NOT EXISTS machine_recipient ON machines(recipient_hash,created)')
+        from .hpc import HPC
+        self.hpc=HPC(store,self)
     def access(self,c,token):
         if not isinstance(token,str) or not re.fullmatch(r'[A-Za-z0-9_-]{43}',token):raise APIError(404,'dashboard not found')
         row=c.execute('SELECT recipient_hash FROM dashboards WHERE token=?',(token,)).fetchone()
         if not row:raise APIError(404,'dashboard not found')
         return row[0]
     def create(self,token,data):
-        if set(data)!={'name'}:raise APIError(400,'only a machine name is accepted')
+        if set(data)-{'name','kind'} or 'name' not in data:raise APIError(400,'only name and kind are accepted')
+        kind=data.get('kind','machine')
+        if kind not in ['machine','hpc']:raise APIError(400,'unsupported machine kind')
         name=text(data.get('name'),60,'machine name').strip()
         if not name or any(ord(ch)<32 for ch in name):raise APIError(400,'invalid machine name')
         with self.store.db() as c:
@@ -29,12 +33,13 @@ class Machines:
             if c.execute('SELECT count(*) FROM machines').fetchone()[0]>=2000:raise APIError(429,'machine capacity reached')
             key='en_machine_'+secrets.token_urlsafe(32);machine_id=secrets.token_hex(16)
             c.execute('INSERT INTO machines(id,recipient_hash,name,key_hash,created) VALUES(?,?,?,?,?)',(machine_id,owner,name,digest(key),self.store.clock()))
-        return {'id':machine_id,'name':name,'machine_key':key,'interval':1}
+            if kind=='hpc':self.hpc.add(c,machine_id)
+        return {'id':machine_id,'name':name,'machine_key':key,'interval':None if kind=='hpc' else 1,'kind':kind}
     def list(self,token):
         with self.store.db(read_only=True) as c:
             owner=self.access(c,token);now=self.store.clock()
             rows=c.execute('SELECT id,name,created,received,payload,enabled FROM machines WHERE recipient_hash=? ORDER BY created,id LIMIT 12',(owner,)).fetchall()
-            return [{ 'id':r['id'],'name':r['name'],'received':r['received'],'state':'disabled' if not r['enabled'] else 'waiting' if r['received'] is None else 'online' if now-r['received']<90 else 'offline','metrics':json.loads(r['payload'])} for r in rows]
+            return [self.hpc.decorate(c,{ 'id':r['id'],'name':r['name'],'received':r['received'],'state':'disabled' if not r['enabled'] else 'waiting' if r['received'] is None else 'online' if now-r['received']<90 else 'offline','metrics':json.loads(r['payload'])},now) for r in rows]
     def enable(self,token,machine_id,enabled):
         if not isinstance(enabled,bool):raise APIError(400,'enabled must be boolean')
         with self.store.db() as c:
@@ -75,6 +80,7 @@ class Machines:
             row=c.execute('SELECT enabled FROM machines WHERE id=? AND key_hash=?',(machine_id,digest(key))).fetchone()
             if not row:raise APIError(401,'invalid machine credential')
             if not row[0]:raise APIError(403,'machine reporting disabled')
+            if c.execute('SELECT 1 FROM hpc_machines WHERE machine_id=?',(machine_id,)).fetchone():raise APIError(400,'use requested HPC results, not continuous telemetry')
             self.store.limit(c,'machine-report:'+machine_id,90,60)
             c.execute('UPDATE machines SET received=?,payload=? WHERE id=?',(self.store.clock(),json.dumps(payload,allow_nan=False),machine_id))
         return {'ok':True}

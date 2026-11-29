@@ -39,7 +39,7 @@ function setup(){
 }
 test("compact status rows render safe text and update automatically every five seconds",async()=>{
  const app=setup();await settle();assert.equal(rows(app).length,2);assert.ok(text(app.nodes.tasks).includes("<img src=x onerror=alert(1)>"));assert.ok(!html.includes('id="refresh"'));assert.equal(app.intervals[0].delay,5000);assert.ok(app.calls[0].url.includes("trends=0"));
- app.tasks[0].metrics.loss=.1;app.intervals[0].fn();await settle();assert.ok(text(app.nodes.tasks).includes("0.1"));assert.equal(app.nodes.summary.children.length,0);assert.equal(app.nodes["machine-empty"].hidden,false);
+ app.tasks[0].metrics.loss=.1;app.intervals[0].fn();await settle();assert.ok(rowFor(app).children[4].title.includes("loss = 0.1"));assert.equal(app.nodes.summary.children.length,0);assert.equal(app.nodes["machine-empty"].hidden,false);
 });
 test("ended task archives from overview and restores without deleting data",async()=>{
  const app=setup();await settle();const runningAction=rowFor(app).children.at(-1);assert.equal(runningAction.children.length,0);
@@ -167,3 +167,87 @@ test("restoring an archived row is immediate and tab change settles correctly",a
 test("archive keeps other rows, tabs and machine cards untouched before and after save",async()=>{const app=setup();await settle();const kept=rowFor(app),tabs=[...app.nodes.tabs.children],cards=[...app.nodes.summary.children];const before=app.calls.length;app.hold();const op=rowFor(app,"2".repeat(32)).children.at(-1).children[0].onclick();await settle();assert.equal(rowFor(app),kept);assert.deepEqual(app.nodes.tabs.children,tabs);assert.equal(text(app.nodes.notice),"");app.release();await op;await settle();assert.equal(rowFor(app),kept);assert.deepEqual(app.nodes.summary.children,cards);assert.equal(app.calls.length,before+1);});
 
 test("archive is immediate but next poll restores attention ordering with stable tones",async()=>{const app=setup();await settle();const template=app.tasks[0];app.tasks.splice(0,app.tasks.length,{...template,id:"a",name:"A run",group:"A"},{...template,id:"b",name:"B done",group:"B",status:"succeeded"},{...template,id:"c",name:"C failed",group:"C",status:"failed"},{...template,id:"d",name:"C run",group:"C"});app.intervals[0].fn();await settle();const prior=rows(app).filter(r=>r.dataset.taskId!=="c").map(r=>[r.dataset.taskId,r.className.match(/cluster-tone-\d/)[0]]);await rowFor(app,"c").children.at(-1).children[0].onclick();await settle();app.intervals[0].fn();await settle();assert.deepEqual(rows(app).map(r=>r.dataset.taskId),["b","a","d"]);for(const r of rows(app))assert.equal(r.className.match(/cluster-tone-\d/)[0],prior.find(p=>p[0]===r.dataset.taskId)[1]);app.tasks.find(t=>t.id==="a").status="failed";app.intervals[0].fn();await settle();assert.equal(rows(app)[0].dataset.taskId,"a");});
+
+test("HPC is a manual snapshot: rendering and polling never request SSH, only a click does",async()=>{
+ const app=setup();await settle();
+ app.machines.push({id:"hpc",kind:"hpc",name:"天河超算",state:"snapshot",received:800,bridge_online:true,query:{state:"done"},metrics:{hpc:{collected_at:800,partition:{idle:1},account:{running_nodes:60,node_limit:100,running_cpus:960,pending_jobs:1},jobs:[{id:"12345",name:"<img src=x>",state:"PENDING",nodes:60,reason:"Priority"}],truncated:false}}});
+ for(let i=0;i<3;i++){app.intervals[0].fn();await settle();}
+ assert.ok(text(app.nodes.summary).includes("查询一次"));assert.ok(text(app.nodes.summary).includes("快照"));assert.ok(!text(app.nodes.summary).includes("离线"));assert.ok(text(app.nodes.summary).includes("<img src=x>"));
+ assert.equal(app.calls.filter(c=>c.url.endsWith("/query")).length,0);
+ const button=app.nodes.summary.children[0].children[0].children[1];await button.onclick();await settle();
+ const requests=app.calls.filter(c=>c.url.endsWith("/query"));assert.equal(requests.length,1);assert.equal(requests[0].options.body,"{}");
+});
+test("HPC failure retains last successful counts and pending requests cannot be clicked again",async()=>{
+ const app=setup();await settle();const machine={id:"hpc",kind:"hpc",name:"天河",state:"snapshot",received:800,bridge_online:false,query:{state:"failed",result:{error_code:"connection_timeout"}},metrics:{hpc:{collected_at:800,partition:{idle:3},account:{running_nodes:60,node_limit:100,running_cpus:960,pending_jobs:1},jobs:[]}}};app.machines.push(machine);app.intervals[0].fn();await settle();assert.ok(text(app.nodes.summary).includes("连接超时"));assert.ok(text(app.nodes.summary).includes("最后查询"));assert.ok(text(app.nodes.summary).includes("60 / 100"));machine.query.state="pending";app.intervals[0].fn();await settle();assert.ok(app.nodes.summary.children[0].children[0].children[1].disabled);assert.ok(text(app.nodes.summary).includes("等待本机查询器"));
+});
+
+test("three mixed cards keep workstations paired and give the distinct HPC the full last row",async()=>{
+ const app=setup();await settle();app.machines.push({id:"h",kind:"hpc",name:"Tianhe",state:"waiting",metrics:{}},{id:"w1",name:"4090",state:"waiting",metrics:{}},{id:"w2",kind:"machine",name:"3090",state:"waiting",metrics:{}});app.intervals[0].fn();await settle();
+ assert.equal(app.nodes.summary.className,"machine-grid machine-grid-featured");assert.deepEqual(app.nodes.summary.children.map(c=>c.dataset.machineId),["w1","w2","h"]);assert.equal(app.nodes.summary.children.filter(c=>c.className.includes("machine-featured")).length,1);assert.ok(app.nodes.summary.children.at(-1).className.includes("machine-featured"));assert.deepEqual(app.machines.map(m=>m.id),["h","w1","w2"]);
+});
+test("same-type odd cards and even mixed cards keep equal widths",async()=>{
+ const app=setup();await settle();for(let i=0;i<3;i++)app.machines.push({id:"w"+i,name:"Workstation",state:"waiting",metrics:{}});app.intervals[0].fn();await settle();assert.equal(app.nodes.summary.className,"machine-grid");assert.ok(app.nodes.summary.children.every(c=>!c.className.includes("machine-featured")));
+ app.machines.push({id:"h",kind:"hpc",name:"Tianhe",state:"waiting",metrics:{}});app.intervals[0].fn();await settle();assert.equal(app.nodes.summary.className,"machine-grid");assert.ok(app.nodes.summary.children.every(c=>!c.className.includes("machine-featured")));
+});
+test("five mixed cards feature the rarer type and clear spanning when a card is removed",async()=>{
+ const app=setup();await settle();for(let i=0;i<4;i++)app.machines.push({id:"w"+i,name:"Workstation",state:"waiting",metrics:{}});app.machines.push({id:"h",kind:"hpc",name:"Tianhe",state:"waiting",metrics:{}});app.intervals[0].fn();await settle();assert.ok(app.nodes.summary.children.at(-1).className.includes("machine-featured"));app.machines.pop();app.intervals[0].fn();await settle();assert.equal(app.nodes.summary.className,"machine-grid");
+});
+
+test("observer health distinguishes unreachable collection from a dead reporter without freshening experiment time",async()=>{
+ const app=setup();await settle();app.tasks[0].outage=true;app.tasks[0].observation={state:"source_unreachable",label:"采集不可达",reporter_online:true,received_at:999,sampled_at:800,experiment_state:"unknown",last_scheduler_state:"RUNNING"};app.intervals[0].fn();await settle();const row=rowFor(app);assert.ok(text(row).includes("采集不可达"));assert.ok(text(row).includes("计算状态未知"));assert.ok(!text(row).includes("监控上报"));assert.equal(app.tasks[0].heartbeat,995);row.children[0].children[0].click();await settle();assert.ok(text(app.nodes["detail-content"]).includes("计算状态未知"));
+});
+test("silent observer has its own status label",async()=>{const app=setup();await settle();app.tasks[0].outage=true;app.tasks[0].observation={state:"reporter_lost",label:"监控器失联",reporter_online:false,received_at:800,sampled_at:790,experiment_state:"unknown"};app.intervals[0].fn();await settle();assert.ok(text(rowFor(app)).includes("监控器失联"));});
+
+
+test("healthy observation stays compact while exact timestamps remain available",async()=>{
+ const app=setup();await settle();app.tasks[0].observation={state:"ok",label:"正常",reporter_online:true,received_at:999,sampled_at:998,experiment_state:"RUNNING",last_scheduler_state:"RUNNING"};app.intervals[0].fn();await settle();const row=rowFor(app),status=row.children[1],heartbeat=row.children[2];
+ assert.equal(text(status),"运行中");assert.ok(!text(row).includes("监控上报"));assert.ok(!text(row).includes("上次采集"));assert.ok(heartbeat.title.includes("最后成功采集"));assert.ok(heartbeat.title.includes("监控器上报"));
+ row.children[0].children[0].click();await settle();const detail=text(app.nodes["detail-content"]);assert.ok(detail.includes("监控器最后上报"));assert.ok(detail.includes("最后成功采集"));
+});
+
+test("abnormal observation keeps a clear but concise collection age",async()=>{
+ const app=setup();await settle();app.tasks[0].observation={state:"waiting",label:"采集延迟",reporter_online:true,received_at:999,sampled_at:930,experiment_state:"RUNNING"};app.intervals[0].fn();await settle();const row=rowFor(app);assert.ok(text(row).includes("采集延迟"));assert.ok(text(row).includes("上次采集 1 分钟前"));assert.ok(!text(row).includes("监控上报"));
+});
+
+test("an unknown experiment state remains visible even with a healthy observer",async()=>{
+ const app=setup();await settle();app.tasks[0].observation={state:"ok",label:"正常",received_at:999,sampled_at:null,experiment_state:"unknown"};app.intervals[0].fn();await settle();assert.ok(text(rowFor(app)).includes("计算状态未知"));
+});
+
+test("terminal tasks never show stale observer as unknown calculation state",async()=>{
+ const app=setup();await settle();
+ const target=app.tasks[1];target.observation={state:"reporter_lost",label:"监控器失联",reporter_online:false,received_at:800,sampled_at:790,experiment_state:"unknown"};
+ for(const terminal of ["succeeded","failed","cancelled"]){target.status=terminal;app.intervals[0].fn();await settle();const row=rowFor(app,target.id);assert.ok(!text(row).includes("计算状态未知"),terminal+" must not imply the finished job is unknown");}
+});
+
+test("terminal task detail does not present stale monitor as current unknown",async()=>{
+ const app=setup();await settle();const target=app.tasks[1];
+ target.observation={state:"reporter_lost",label:"监控器失联",reporter_online:false,received_at:800,sampled_at:790,experiment_state:"unknown",last_scheduler_state:"COMPLETED"};
+ app.intervals[0].fn();await settle();rowFor(app,target.id).children[0].children[0].onclick();await settle();
+ const detail=text(app.nodes["detail-content"]);assert.ok(!detail.includes("计算状态未知"));assert.ok(!detail.includes("监控器失联"));assert.ok(detail.includes("COMPLETED"));
+});
+
+function progressFor(app){return rowFor(app).children[4].children[0];}
+function progressTrack(app){return progressFor(app).children[1];}
+test("progress uses reported percent or scoped counts and updates on polling",async()=>{
+ const app=setup();await settle();
+ for(const [metrics,expected] of [[{main_archived:37,main_total:52},3700/52],[{figures_published:6,figures_total:7,fig01_finished:37,fig01_total:42},600/7],[{trials_reported:10,trials_planned:21},1000/21],[{progress_percent:37},37],[{progress:.4},40],[{progress:23},23],[{completed:2,total:8},25],[{figures_published_completed:3,figures_published_total:7},300/7],[{completed_jobs:21,total_jobs:42},50],[{epoch:4,total_epochs:10},40],[{progress_percent:0},0]]){
+  app.tasks[0].metrics=metrics;app.intervals[0].fn();await settle();assert.equal(Number(progressTrack(app).attributes["aria-valuenow"]),expected);
+ }
+ assert.ok(html.includes(">任务进度</th>"));
+});
+test("unknown progress never derives completion from health, time, loss or unrelated counts",async()=>{
+ const app=setup();await settle();
+ for(const metrics of [{loss:.1,available_mib:98,running:1},{completed:3},{foo_done:4,bar_total:10},{progress_percent:-1},{progress_percent:101},{done:11,total:10},{done:1,total:0},{progress_percent:"50"}]){
+  app.tasks[0].metrics=metrics;app.intervals[0].fn();await settle();assert.equal(progressFor(app).children.length,1);assert.ok(!text(progressFor(app)).includes("%"));
+ }
+ assert.ok(progressFor(app).className.includes("unknown"));
+});
+test("outage and terminal states freeze progress without fabricating success",async()=>{
+ const app=setup();await settle();app.tasks[0].metrics={done:3,total:10};
+ for(const status of ["failed","cancelled"]){app.tasks[0].status=status;app.intervals[0].fn();await settle();assert.equal(progressTrack(app).attributes["aria-valuenow"],"30");assert.ok(!progressFor(app).className.includes("progressing"));}
+ app.tasks[0].status="running";app.tasks[0].outage=true;app.intervals[0].fn();await settle();assert.equal(progressTrack(app).attributes["aria-valuenow"],"30");assert.ok(progressFor(app).title.includes("最后已知"));
+ app.tasks[0].outage=false;app.tasks[0].status="succeeded";app.intervals[0].fn();await settle();assert.equal(progressTrack(app).attributes["aria-valuenow"],"100");
+ app.tasks[0].status="running";app.tasks[0].metrics={endnote_queued:1};app.intervals[0].fn();await settle();assert.equal(progressFor(app).children.length,1);assert.equal(text(progressFor(app)),"—");
+});
+
+test("known progress uses CSP-safe geometry instead of blocked inline width styles",async()=>{const app=setup();await settle();app.tasks[0].metrics={done:11,total:21};app.intervals[0].fn();await settle();const track=progressTrack(app),fill=track.children[0];assert.equal(track.tag,"svg");assert.equal(fill.tag,"rect");assert.equal(Number(fill.attributes.width),1100/21);assert.equal(fill.attributes.style,undefined);});

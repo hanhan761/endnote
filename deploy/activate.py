@@ -1,4 +1,4 @@
-"""Checksum-verified, no-build activation. Execute with sudo on the 4090 only."""
+"""Checksum-verified, no-build activation. Execute only on an explicitly authorized host."""
 import argparse
 import datetime
 import fcntl
@@ -20,8 +20,9 @@ from urllib.error import HTTPError
 ROOT=Path("/opt/endnote")
 TUNNEL=Path("/etc/cloudflared/config.yml")
 UNIT=Path("/etc/systemd/system/endnote.service")
-SOURCE=Path("/opt/matterswarm-workstation/shared/.env.production")
-RULE="  - hostname: am.matterswarm.com\n    path: ^/endnote(?:/.*)?$\n    service: http://127.0.0.1:8380\n"
+SOURCE=None
+PUBLIC_HOST=None
+RULE="  - hostname: example.invalid\n    path: ^/endnote(?:/.*)?$\n    service: http://127.0.0.1:8380\n"
 def command(*args):
     p=subprocess.run(args,text=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=45)
     if p.returncode: raise RuntimeError("command failed: "+args[0])
@@ -43,6 +44,7 @@ def origin_baseline(config):
         if values[url]>=500:raise RuntimeError("existing origin degraded: "+url)
     return values
 def smtp_config():
+    if SOURCE is None:raise RuntimeError("provide --smtp-env or preinstall /etc/endnote/smtp.json")
     result={}
     for line in SOURCE.read_text().splitlines():
         if "=" not in line:continue
@@ -75,14 +77,36 @@ def restore(info):
         command("systemctl","daemon-reload")
     command("systemctl","is-active","cloudflared")
 
+def validate_archive(raw):
+    data={}
+    with tarfile.open(fileobj=io.BytesIO(raw),mode="r:gz") as t:
+        members=t.getmembers()
+        if len(members)>128 or sum(m.size for m in members)>2_000_000:raise RuntimeError("expanded artifact too large")
+        for member in members:
+            name=member.name
+            p=PurePosixPath(name)
+            if not member.isfile() or p.is_absolute() or ".." in p.parts or name in data:raise RuntimeError("unsafe archive member")
+            if name not in {"MANIFEST.json","endnote/_vendor/oauthlib-3.3.1.dist-info/METADATA","endnote/_vendor/oauthlib-3.3.1.dist-info/licenses/LICENSE"} and not (name.startswith("endnote/") and p.suffix in {".py",".js",".html",".css",".svg"}):raise RuntimeError("unexpected archive member")
+            data[name]=t.extractfile(member).read()
+    manifest=json.loads(data.pop("MANIFEST.json"))
+    if manifest.get("format")!=1 or manifest.get("files")!={k:hashlib.sha256(v).hexdigest() for k,v in sorted(data.items())}:raise RuntimeError("manifest mismatch")
+    return data
+
 def main():
+    global SOURCE,PUBLIC_HOST,RULE
     parser=argparse.ArgumentParser()
     parser.add_argument("archive",nargs="?")
     parser.add_argument("sha256",nargs="?")
     parser.add_argument("--rollback")
+    parser.add_argument("--expected-hostname",required=True)
+    parser.add_argument("--public-hostname",required=True)
+    parser.add_argument("--smtp-env",type=Path)
     args=parser.parse_args()
+    if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?",args.public_hostname):raise RuntimeError("invalid public hostname")
+    SOURCE=args.smtp_env;PUBLIC_HOST=args.public_hostname
+    RULE=RULE.replace("example.invalid",PUBLIC_HOST)
     if os.geteuid()!=0:raise RuntimeError("root required")
-    if socket.gethostname()!="ps":raise RuntimeError("4090 workstation identity required")
+    if socket.gethostname()!=args.expected_hostname:raise RuntimeError("authorized target identity mismatch")
     lock=open("/var/lock/endnote-deploy.lock","w")
     fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
     # Serialize against other edits to the same tunnel.
@@ -97,22 +121,11 @@ def main():
     if archive.stat().st_size>2_000_000:raise RuntimeError("archive too large")
     raw=archive.read_bytes()
     if hashlib.sha256(raw).hexdigest()!=args.sha256:raise RuntimeError("archive checksum mismatch")
-    data={}
-    with tarfile.open(fileobj=io.BytesIO(raw),mode="r:gz") as t:
-        members=t.getmembers()
-        if len(members)>100 or sum(m.size for m in members)>2_000_000:raise RuntimeError("expanded artifact too large")
-        for member in members:
-            name=member.name
-            p=PurePosixPath(name)
-            if not member.isfile() or p.is_absolute() or ".." in p.parts or name in data:raise RuntimeError("unsafe archive member")
-            if name!="MANIFEST.json" and not (name.startswith("endnote/") and p.suffix in {".py",".js",".html",".css"}):raise RuntimeError("unexpected archive member")
-            data[name]=t.extractfile(member).read()
-    manifest=json.loads(data.pop("MANIFEST.json"))
-    if manifest.get("format")!=1 or manifest.get("files")!={k:hashlib.sha256(v).hexdigest() for k,v in sorted(data.items())}:raise RuntimeError("manifest mismatch")
+    data=validate_archive(raw)
     command("systemctl","is-active","cloudflared")
     cfg=TUNNEL.read_text()
     baseline=origin_baseline(cfg)
-    if not re.search(r"^\s+- hostname: am\.matterswarm\.com\s*$",cfg,re.M):raise RuntimeError("existing hostname ingress missing")
+    if not re.search(r"^\s+- hostname: "+re.escape(PUBLIC_HOST)+r"\s*$",cfg,re.M):raise RuntimeError("existing hostname ingress missing")
     if not (ROOT/"current").exists():
         sock=socket.socket();sock.bind(("127.0.0.1",8380));sock.close()
     else:health()
@@ -174,7 +187,7 @@ WorkingDirectory=/opt/endnote/current
 ExecStart=/usr/bin/python3 -B -m endnote.server --bind 127.0.0.1 --port 8380 --prefix /endnote --trusted-local-proxy
 Environment=PYTHONUNBUFFERED=1
 Environment=ENDNOTE_STATE_DIR=/var/lib/endnote
-Environment=ENDNOTE_PUBLIC_URL=https://am.matterswarm.com/endnote
+Environment=ENDNOTE_PUBLIC_URL=https://example.invalid/endnote
 Environment=ENDNOTE_MAIL_ENABLED=true
 Environment=ENDNOTE_SIGNUP_ENABLED=true
 StateDirectory=endnote
@@ -205,6 +218,7 @@ LimitNOFILE=1024
 [Install]
 WantedBy=multi-user.target
 """
+    unit=unit.replace("example.invalid",PUBLIC_HOST)
     try:
         UNIT.write_text(unit)
         command("systemd-analyze","verify",str(UNIT))
@@ -216,7 +230,7 @@ WantedBy=multi-user.target
             except Exception:time.sleep(1)
         else:raise RuntimeError("candidate origin did not start")
         if RULE not in cfg:
-            candidate=cfg.replace("  - hostname: am.matterswarm.com\n",RULE+"  - hostname: am.matterswarm.com\n",1)
+            candidate=cfg.replace("  - hostname: "+PUBLIC_HOST+"\n",RULE+"  - hostname: "+PUBLIC_HOST+"\n",1)
             candidate_file=ops/"cloudflared.candidate.yml";candidate_file.write_text(candidate);candidate_file.chmod(0o600)
             command("cloudflared","--config",str(candidate_file),"tunnel","ingress","validate")
             info["tunnel_changed"]=True;record(record_path,info)

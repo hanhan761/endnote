@@ -39,6 +39,38 @@ def gpu_metrics():
         return rows
     except (OSError,ValueError,subprocess.TimeoutExpired):return []
 
+def disk_mounts():
+    """Mounted local filesystems, not raw disks, RAM, network or image mounts."""
+    if sys.platform.startswith('linux'):
+        try:
+            mounts=[]
+            for line in Path('/proc/self/mountinfo').read_text().splitlines():
+                before,after=line.split(' - ',1);fields=before.split();filesystem,source,*_=after.split()
+                if not source.startswith('/dev/') or source.startswith('/dev/loop') or filesystem in {'squashfs','iso9660'}:continue
+                # mountinfo escapes spaces, tabs, newlines and backslashes as octal.
+                import re
+                mount=re.sub(r'\\([0-7]{3})',lambda m:chr(int(m[1],8)),fields[4])
+                mounts.append(mount)
+            return mounts
+        except (OSError,ValueError,IndexError):return [Path.home().anchor]
+    if os.name=='nt':
+        mask=ctypes.windll.kernel32.GetLogicalDrives()
+        if mask:return [chr(65+i)+':\\' for i in range(26) if mask&(1<<i) and ctypes.windll.kernel32.GetDriveTypeW(ctypes.c_wchar_p(chr(65+i)+':\\'))==3]
+    return [Path.home().anchor]
+
+def disk_capacity():
+    """Sum each mounted filesystem once; bind mounts must not inflate capacity."""
+    total=used=0;seen=set()
+    for mount in disk_mounts():
+        try:
+            identity=os.stat(mount).st_dev
+            if identity in seen:continue
+            disk=shutil.disk_usage(mount)
+            if disk.total<=0:continue
+            seen.add(identity);total+=disk.total;used+=disk.used
+        except OSError:continue
+    return (total,used) if seen else (None,None)
+
 class Collector:
     def __init__(self):self.previous=self.cpu_times()
     def cpu_times(self):
@@ -86,8 +118,7 @@ class Collector:
             if total>0:cpu=max(0,min(100,100*(1-idle/total)))
         self.previous=current
         total,used=self.memory()
-        try:disk=shutil.disk_usage(Path.home().anchor);disk_total,disk_used=disk.total,disk.used
-        except OSError:disk_total,disk_used=None,None
+        disk_total,disk_used=disk_capacity()
         return dict(cpu_percent=cpu,cpu_temperature=self.temperature(),memory_total=total,memory_used=used,disk_total=disk_total,disk_used=disk_used,gpus=gpu_metrics())
 
 def main(config=None):

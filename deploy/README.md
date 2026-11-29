@@ -1,55 +1,52 @@
-# Deploy to the authorized 4090 workstation
+# Deploy an immutable release
 
-No build runs on the workstation. Package and test locally with scripts/package_release.py.
-deploy/activate.py accepts an uploaded archive and its exact SHA-256 and runs as root,
-under /var/lock/endnote-deploy.lock. It verifies member boundaries, checksums,
-available resources and service/ingress health before mutation.
+Deploy only to an explicitly authorized machine. Hostnames, recipient addresses,
+SMTP settings, credentials, state and release receipts are private operator data.
 
-Layout:
-- /opt/endnote/releases/<archive-sha256>/ — immutable verified Python + static assets.
-- /opt/endnote/current — active symlink; previous symlink recorded under ops.
-- /var/lib/endnote/ — persistent SQLite state, owned by systemd DynamicUser.
-- /etc/endnote/smtp.json — root-only minimal SMTP credentials, delivered via LoadCredential.
-- /opt/endnote/ops/ — release records and named service/tunnel backups.
+## Build and test locally
 
-First publication adds an ingress rule for am.matterswarm.com path ^/endnote(?:/.*)?$
-before the existing catch-all rule for that hostname. It targets http://127.0.0.1:8380.
-No DNS record, public listening port, shared Caddy file or application container changes.
-cloudflared ingress validate must pass; the existing tunnel briefly restarts to read
-the new route. Recheck all existing tunnel hostnames after activation.
+~~~sh
+python -m pip install -r requirements.txt
+python scripts/package_release.py
+python -m unittest discover -s tests -v
+node --test tests/dashboard_ui.cjs
+~~~
 
-Use yun with registered workstation identity and --confirm-target workstation.
-Never weaken host checking. SMTP credentials are filtered on-host from the existing
-authorized /opt/matterswarm-workstation/shared/.env.production. No populated env
-file is uploaded, downloaded, printed or committed.
+The builder vendors pinned OAuthlib and its license. Production performs no build
+or dependency installation. Keep build artifacts out of Git.
 
-Before activation: verify host identity, ports, disk/inodes, memory, pressure, running
-workloads and origins. Abort if another deployment holds the lock, existing origins
-are degraded, or sustained host pressure is present. Require 2 GiB or 15% filesystem
-reserve after staging, whichever is greater.
+## Activate on an authorized Linux host
 
-Activation command (after bounded upload):
-sudo -n python3 /home/codex-admin/endnote-activate.py \
-  /home/codex-admin/endnote-release.tar.gz SHA256
+The optional activate.py helper targets systemd, an existing cloudflared tunnel,
+loopback port 8380 and the /endnote prefix. Review those assumptions before use;
+it does not provision SSH, DNS or a tunnel. Pass the exact verified host identity:
 
-The archive path and expected checksum must come from the local packaging output.
-Mail authentication uses TLS; validate SMTP login and NOOP without sending a test
-message. Actual delivery to a real recipient requires their verified address.
+~~~sh
+sudo -n python3 deploy/activate.py /private/endnote-release.tar.gz ARCHIVE_SHA256 \
+  --expected-hostname AUTHORIZED_HOST --public-hostname notify.example.com
+~~~
 
-After activation:
-1. Check endnote.service / cloudflared and local /endnote/health.
-2. From the development machine check public DNS/TLS and /endnote/health.
-3. Observe at least 60 seconds with consecutive passing checks.
-4. Retain the previous release and configuration backups; no automatic cleanup.
+Preinstall root-only /etc/endnote/smtp.json, or pass --smtp-env with an explicitly
+approved local SMTP env file. Populated files never belong in Git. systemd
+LoadCredential delivers the minimal SMTP configuration. TLS login and NOOP are
+checked without sending a message.
 
-Rollback:
-Use deploy/activate.py --rollback RELEASE_RECORD as root. This restores the saved
-current symlink, service configuration and tunnel configuration, validates ingress,
-then restarts only endnote and cloudflared as needed. For first installation,
-rollback stops/disables endnote and restores the original tunnel, leaving database,
-credential file and immutable release for diagnosis. No database schema downgrade.
-Source releases use additive schema only; review compatibility before future changes.
+Activation checks the archive SHA-256, bounded members, paths and file manifest;
+takes deployment/tunnel locks; checks disk, memory, pressure and existing origins;
+retains prior immutable releases and private rollback records. Disk reserve must
+remain at least 2 GiB or 15%, whichever is greater. It switches /opt/endnote/current,
+validates the service and ingress, and checks health. Observe origin/public health
+for at least 60 seconds afterwards. No database or release cleanup is automatic.
 
-Set ENDNOTE_SIGNUP_ENABLED=false in the service to pause new registrations.
-Set ENDNOTE_MAIL_ENABLED=false to pause real delivery while retaining pending mail.
-Do not replace or delete the existing SMTP source or other services.
+Private paths: /opt/endnote/releases, /opt/endnote/ops, /var/lib/endnote and
+/etc/endnote. Back up state privately and review schema compatibility before rollback:
+
+~~~sh
+sudo -n python3 deploy/activate.py --rollback /private/release.json \
+  --expected-hostname AUTHORIZED_HOST --public-hostname notify.example.com
+~~~
+
+ENDNOTE_SIGNUP_ENABLED=false pauses registration. ENDNOTE_MAIL_ENABLED=false
+pauses delivery while retaining pending mail. Optional OAuth setup is documented
+in [OAUTH.md](../docs/OAUTH.md). Machine collectors are opt-in and downloaded
+privately from the dashboard; no machine-specific installer is included.
