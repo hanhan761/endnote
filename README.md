@@ -1,5 +1,9 @@
 # endnote
 
+> **统一技能入口：[yun（计算 · 提醒 · Google Drive 归档）](https://github.com/hanhan761/yun)。**
+> endnote 服务源码已保留历史地合入该仓库的 `components/endnote`；本仓库继续保留独立服务与原有 API。
+> 新技能安装与云盘“不走梯子、失败不回退”的传输入口请使用 yun；Google 网络可达性和用户授权仍需单独验证。
+
 ![endnote 功能概览](docs/images/endnote-overview.png)
 
 **end 的时候 note 一下。** 为实验和后台任务提供条件触发的邮件提醒。
