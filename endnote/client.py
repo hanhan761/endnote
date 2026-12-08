@@ -59,6 +59,10 @@ class Client:
         """Caller persists sequence/event_id; retries preserve the same identity."""
         return self.request('/v1/tasks/'+run_id+'/events',{'event_id':event_id,'type':kind,'generation':generation,'sequence':sequence,'metrics':metrics or {},'message':message},key=task_key,retries=3)
 
+    def assessment(self,run_id):
+        """Read independent verdict; legacy completion events are declarations only."""
+        return self.request('/v1/tasks/'+run_id+'/assessment')
+
     def run_status(self,run_id):
         return self.request('/v1/control/'+run_id)
 
@@ -128,6 +132,7 @@ def main():
     sub=parser.add_subparsers(dest="action",required=True)
     p=sub.add_parser("request-code"); p.add_argument("--email")
     p=sub.add_parser("verify"); p.add_argument("--email")
+    p=sub.add_parser("assessment"); p.add_argument("--task",required=True)
     p=sub.add_parser("list")
     p=sub.add_parser("run"); p.add_argument("--email"); p.add_argument("--name",required=True); p.add_argument("--group",help="Stable module name shared by all rounds"); p.add_argument("--heartbeat-timeout",type=int,default=300); p.add_argument("--heartbeat-interval",type=int,default=60); p.add_argument("--runtime-timeout",type=int); p.add_argument("--rules",help="JSON file of metric rules"); p.add_argument("command",nargs=argparse.REMAINDER)
     p=sub.add_parser("event"); p.add_argument("--task",required=True); p.add_argument("--type",required=True,choices=["heartbeat","metric","queued","started","succeeded","failed","cancelled"]); p.add_argument("--metrics",default="{}"); p.add_argument("--message",default="")
@@ -150,6 +155,7 @@ def main():
         with os.fdopen(fd,"w") as f: json.dump({"url":client.url,"api_key":result["api_key"],"email":result["email"]},f)
         os.chmod(target,0o600)
         print("Saved account key to "+str(target)+"; load it into ENDNOTE_API_KEY privately.")
+    elif args.action=="assessment": print(json.dumps(client.assessment(args.task),ensure_ascii=False,indent=2))
     elif args.action=="list": print(json.dumps(client.request("/v1/tasks"),ensure_ascii=False,indent=2))
     elif args.action=="event":
         key=os.getenv("ENDNOTE_TASK_KEY")

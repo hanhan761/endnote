@@ -188,7 +188,7 @@ class Handler(BaseHTTPRequestHandler):
                 options=parse_qs(urlsplit(self.path).query)
                 trend_filter=options.get('trends',['1'])[0]
                 if trend_filter not in {'0','1'}:raise APIError(400,'invalid trend filter')
-                return self.reply(200,self.server.store.machines.dashboard(dashboard.group(1),int(raw_offset),archive_filter=='1',options.get('status',['all'])[0],options.get('q',[''])[0],trend_filter=='1',options.get('task',[None])[0]))
+                return self.reply(200,self.server.store.machines.dashboard(dashboard.group(1),int(raw_offset),archive_filter=='1',options.get('status',['all'])[0],options.get('q',[''])[0],trend_filter=='1',options.get('task',[None])[0],options.get('verified',['0'])[0]=='1'))
             if dashboard_page and self.command in {'GET','HEAD'}:return self.reply(200,(STATIC/'dashboard.html').read_bytes(),'text/html; charset=utf-8')
             auth=self.headers.get("Authorization","")
             key=auth[7:] if auth.startswith("Bearer ") else ""
@@ -227,10 +227,12 @@ class Handler(BaseHTTPRequestHandler):
             elif route=="/v1/tasks" and self.command=="POST": return self.reply(201,store.create_task(key,data))
             elif route=="/v1/tasks" and self.command=="GET": result=store.list_tasks(key)
             else:
-                match=re.fullmatch(r"/v1/tasks/([0-9a-f]{32})(/(?:events|observation))?",route)
+                match=re.fullmatch(r"/v1/tasks/([0-9a-f]{32})(/(?:events|observation|assessment|verification))?",route)
                 if not match: raise APIError(404,"not found")
                 task_id,events=match.groups()
-                if events=="/observation" and self.command=="POST": result=store.observation(key,task_id,data)
+                if events=="/assessment" and self.command=="GET": result=store.progress_guard.get(key,task_id)
+                elif events=="/verification" and self.command=="POST": result=store.progress_guard.record(key,task_id,data)
+                elif events=="/observation" and self.command=="POST": result=store.observation(key,task_id,data)
                 elif events=="/events" and self.command=="POST": result=store.event(key,task_id,data)
                 elif not events and self.command=="GET": result=store.task_detail(key,task_id)
                 elif not events and self.command=="DELETE": result=store.delete_task(key,task_id)

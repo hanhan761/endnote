@@ -183,6 +183,7 @@ class Control:
             result=[]
             for row in rows:
                 item={k:row[k] for k in ['id','name','status','heartbeat','heartbeat_seq','project','generation','version','paused','budget','spent','project_paused','project_version']}
+                item['assessment']=self.store.progress_guard.view(c,row)
                 item['name']=redact(item['name'],100)
                 item['heartbeat_timeout']=json.loads(row['config'])['heartbeat_timeout']
                 item['incidents']=[]

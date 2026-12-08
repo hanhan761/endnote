@@ -82,7 +82,7 @@ test("queued is explicit, persists through heartbeats, and yields to outage or c
 test("optional multi-machine dials replace task totals without inventing missing metrics",async()=>{
  const app=setup();await settle();const metrics={cpu_percent:24,cpu_temperature:55,memory_total:32*1024**3,memory_used:16*1024**3,disk_total:1024**4,disk_used:256*1024**3,gpus:[{index:0,name:"NVIDIA RTX 4090",percent:99,temperature:73,memory_total:24*1024**3,memory_used:8*1024**3,power:330},{index:1,name:"GPU second",percent:55,temperature:68,memory_total:24*1024**3,memory_used:4*1024**3}]};
  app.machines.push({id:"a",name:"<img onerror=alert(1)> workstation",state:"online",received:995,metrics},{id:"b",name:"云主机",state:"offline",received:800,metrics:{cpu_percent:null,gpus:[]}});app.intervals[0].fn();await settle();
- assert.equal(app.nodes.summary.children.length,2);assert.equal(app.nodes["machine-empty"].hidden,true);assert.ok(text(app.nodes["machine-count"]).includes("2 台"));assert.ok(text(app.nodes.summary).includes("99%"));assert.ok(text(app.nodes.summary).includes("GPU second"));assert.ok(text(app.nodes.summary).includes("离线 · 数据已过期"));assert.ok(text(app.nodes.summary).includes("温度暂无数据"));assert.ok(!text(app.nodes.summary).includes("已归档"));assert.equal(rows(app).length,2);
+ assert.equal(app.nodes.summary.children.length,2);assert.equal(app.nodes["machine-empty"].hidden,true);assert.ok(text(app.nodes["machine-count"]).includes("2 台"));assert.ok(text(app.nodes.summary).includes("99%"));assert.ok(text(app.nodes.summary).includes("GPU second"));assert.ok(text(app.nodes.summary).includes("离线 · 数据已过期"));assert.ok(text(app.nodes.summary).includes("温度 —"));assert.ok(text(app.nodes.summary).includes("55% · 68 °C"));assert.equal((text(app.nodes.summary).match(/99%/g)||[]).length,1);assert.ok(!text(app.nodes.summary.children[0]).includes("最后上报"));assert.ok(text(app.nodes.summary.children[1]).includes("最后上报"));assert.ok(!text(app.nodes.summary).includes("已归档"));assert.equal(rows(app).length,2);
  app.machines[0].metrics.cpu_percent=70;app.intervals[0].fn();await settle();assert.ok(text(app.nodes.summary).includes("70%"));
  app.nodes["add-machine"].onclick();assert.equal(app.nodes["machine-setup"].open,true);app.nodes["close-machine-setup"].onclick();assert.equal(app.nodes["machine-setup"].open,false);
 });
@@ -228,12 +228,13 @@ test("terminal task detail does not present stale monitor as current unknown",as
 
 function progressFor(app){return rowFor(app).children[4].children[0];}
 function progressTrack(app){return progressFor(app).children[1];}
-test("progress uses reported percent or scoped counts and updates on polling",async()=>{
+test("progress uses independently verified counts, never reporter percentages",async()=>{
  const app=setup();await settle();
- for(const [metrics,expected] of [[{main_archived:37,main_total:52},3700/52],[{figures_published:6,figures_total:7,fig01_finished:37,fig01_total:42},600/7],[{trials_reported:10,trials_planned:21},1000/21],[{progress_percent:37},37],[{progress:.4},40],[{progress:23},23],[{completed:2,total:8},25],[{figures_published_completed:3,figures_published_total:7},300/7],[{completed_jobs:21,total_jobs:42},50],[{epoch:4,total_epochs:10},40],[{progress_percent:0},0]]){
-  app.tasks[0].metrics=metrics;app.intervals[0].fn();await settle();assert.equal(Number(progressTrack(app).attributes["aria-valuenow"]),expected);
+ for(const [current,total] of [[37,52],[6,7],[10,21],[0,100]]){
+  app.tasks[0].metrics={progress_percent:100};app.tasks[0].assessment={state:'running',label:'已核实运行',execution:'running',verification:'pending',progress:{current,total,accepted:0,unit:'数值回执',sampled_at:1700000000}};app.intervals[0].fn();await settle();assert.equal(Number(progressTrack(app).attributes['aria-valuenow']),100*current/total);
  }
- assert.ok(html.includes(">任务进度</th>"));
+ delete app.tasks[0].assessment;app.tasks[0].status='succeeded';app.intervals[0].fn();await settle();assert.equal(progressFor(app).children.length,1);
+ assert.ok(html.includes('>任务进度</th>'));
 });
 test("unknown progress never derives completion from health, time, loss or unrelated counts",async()=>{
  const app=setup();await settle();
@@ -242,12 +243,7 @@ test("unknown progress never derives completion from health, time, loss or unrel
  }
  assert.ok(progressFor(app).className.includes("unknown"));
 });
-test("outage and terminal states freeze progress without fabricating success",async()=>{
- const app=setup();await settle();app.tasks[0].metrics={done:3,total:10};
- for(const status of ["failed","cancelled"]){app.tasks[0].status=status;app.intervals[0].fn();await settle();assert.equal(progressTrack(app).attributes["aria-valuenow"],"30");assert.ok(!progressFor(app).className.includes("progressing"));}
- app.tasks[0].status="running";app.tasks[0].outage=true;app.intervals[0].fn();await settle();assert.equal(progressTrack(app).attributes["aria-valuenow"],"30");assert.ok(progressFor(app).title.includes("最后已知"));
- app.tasks[0].outage=false;app.tasks[0].status="succeeded";app.intervals[0].fn();await settle();assert.equal(progressTrack(app).attributes["aria-valuenow"],"100");
- app.tasks[0].status="running";app.tasks[0].metrics={endnote_queued:1};app.intervals[0].fn();await settle();assert.equal(progressFor(app).children.length,1);assert.equal(text(progressFor(app)),"—");
+test("stale evidence retains a labelled historical value, not a live success",async()=>{
+ const app=setup();await settle();app.tasks[0].metrics={progress_percent:100};app.tasks[0].assessment={state:'unknown',label:'证据过期，状态未知',execution:'unknown',verification:'stale',progress:{current:3,total:10,accepted:0,unit:'数值回执',sampled_at:1700000000,historical:true}};app.intervals[0].fn();await settle();assert.equal(progressTrack(app).attributes['aria-valuenow'],'30');assert.ok(progressFor(app).title.includes('证据已过期'));assert.ok(text(rowFor(app)).includes('状态未知'));
 });
-
-test("known progress uses CSP-safe geometry instead of blocked inline width styles",async()=>{const app=setup();await settle();app.tasks[0].metrics={done:11,total:21};app.intervals[0].fn();await settle();const track=progressTrack(app),fill=track.children[0];assert.equal(track.tag,"svg");assert.equal(fill.tag,"rect");assert.equal(Number(fill.attributes.width),1100/21);assert.equal(fill.attributes.style,undefined);});
+test("known progress uses CSP-safe geometry",async()=>{const app=setup();await settle();app.tasks[0].assessment={state:'running',label:'已核实运行',execution:'running',verification:'pending',progress:{current:11,total:21,accepted:0,unit:'回执',sampled_at:1700000000}};app.intervals[0].fn();await settle();const track=progressTrack(app),fill=track.children[0];assert.equal(track.tag,'svg');assert.equal(fill.tag,'rect');assert.equal(Number(fill.attributes.width),1100/21);assert.equal(fill.attributes.style,undefined);});

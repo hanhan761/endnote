@@ -104,6 +104,7 @@ def run_view(control, c, task, registry):
         'run_id': task['id'], 'project_id': digest(canonical([task['owner'], registry['project']])),
         'project_name': redact(registry['project'], 60), 'name': redact(task['name'], 100),
         'generation': registry['generation'], 'collected_at': iso(now),
+        'assessment': control.store.progress_guard.view(c,task),
         'reported_status': fact(task['status'], 'persisted reporter event/task initialization', updated, 'cached'),
         'last_heartbeat': fact(iso(task['heartbeat']) if task['heartbeat_seq'] > 0 else None,
                                heartbeat_source, task['heartbeat'] if task['heartbeat_seq'] > 0 else None, 'cached'),

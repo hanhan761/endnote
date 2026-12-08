@@ -30,8 +30,8 @@ class Observations:
   v=c.execute('SELECT * FROM task_observations WHERE task=?',(task['id'],)).fetchone()
   if v is None:return None
   now=self.store.clock();timeout=json.loads(task['config'])['heartbeat_timeout'];online=now-v['received']<timeout;age=None if v['sampled'] is None else max(0,now-v['sampled'])
-  state='reporter_lost' if not online else 'access_blocked' if v['state']=='blocked' else 'source_unreachable' if v['state'] in {'unreachable','waiting'} else 'source_stale' if age is None or age>=timeout else 'events_stale' if now-task['heartbeat']>=timeout else 'ok'
-  return dict(state=state,label=LABELS[state],reporter_online=online,received_at=v['received'],reported_at=v['reported'],sampled_at=v['sampled'],source_age_seconds=age,source_state=v['state'],reason=v['reason'],last_scheduler_state=v['scheduler'],experiment_state=v['scheduler'] if online and v['state']=='reachable' and age is not None and age<timeout else 'unknown')
+  state='ended' if task['status'] in TERMINAL else 'reporter_lost' if not online else 'access_blocked' if v['state']=='blocked' else 'source_unreachable' if v['state'] in {'unreachable','waiting'} else 'source_stale' if age is None or age>=timeout else 'events_stale' if now-task['heartbeat']>=timeout else 'ok'
+  return dict(state=state,label='监控已结束' if state=='ended' else LABELS[state],reporter_online=online,received_at=v['received'],reported_at=v['reported'],sampled_at=v['sampled'],source_age_seconds=age,source_state=v['state'],reason=v['reason'],last_scheduler_state=v['scheduler'],experiment_state=v['scheduler'] if online and v['state']=='reachable' and age is not None and age<timeout else 'unknown')
  def explanation(self,observation):
   v=observation;sample='尚无成功采集' if v['sampled_at'] is None else __import__('time').strftime('%Y-%m-%d %H:%M:%S UTC',__import__('time').gmtime(v['sampled_at']))
   return v['label']+'；最后成功采集：'+sample+'。'+('监控器仍在上报，但计算状态未知；这不证明作业停止。' if v['experiment_state']=='unknown' and v['reporter_online'] else '监控器未及时上报，计算状态未知；需恢复采集后核验。' if not v['reporter_online'] else '采集通道有响应，但实验事件未及时更新，需核验进展。')

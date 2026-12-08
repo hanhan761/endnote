@@ -318,8 +318,8 @@ class Behavior(unittest.TestCase):
             self.event(task,"succeeded")
             with self.store.db() as c:
                 row=c.execute("SELECT subject,body FROM notices WHERE task=? AND kind!='started'",(task["id"],)).fetchone()
-            self.assertEqual(row[0],"[成功] 模型 seed42 第3次 · #"+task["id"][:8])
-            self.assertIn("发送原因：实验主动报告成功结束。",row[1])
+            self.assertEqual(row[0],"[自报未核验] 模型 seed42 第3次 · #"+task["id"][:8])
+            self.assertIn("发送原因：Agent 自报成功，未经独立核验；不证明实验完成或验收通过。",row[1])
             self.assertIn(task["id"],row[1])
             self.assertIn("创建时间：",row[1])
         task=self.task(heartbeat_timeout=30)

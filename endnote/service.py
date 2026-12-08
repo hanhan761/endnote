@@ -24,10 +24,15 @@ OPERATORS = {"gt": lambda a,b:a>b, "gte": lambda a,b:a>=b,
 DEFAULT_SUBJECT = "[$reason] $name · #$task_id"
 PREVIOUS_SUBJECT = "[endnote][$reason] $name · #$task_id"
 LEGACY_SUBJECT = "[endnote] $name · $reason"
-REASON_LABELS = {"started":"开始", "succeeded":"成功", "failed":"失败", "heartbeat_timeout":"中断", "runtime_timeout":"超时"}
+REASON_LABELS = {"progress_conflict":"上报不一致", "started":"开始", "succeeded":"成功", "failed":"失败", "heartbeat_timeout":"中断", "runtime_timeout":"超时"}
 
 NOTIFY = {"succeeded", "failed", "heartbeat_timeout", "runtime_timeout"}
 TERMINAL = {"succeeded", "failed", "cancelled"}
+
+# Bound monitoring payloads while allowing multi-branch experiment metrics.
+MAX_EVENT_METRICS = 100
+MAX_TASK_METRICS = 100
+INTERNAL_METRICS = frozenset({"endnote_queued"})
 
 class APIError(Exception):
     def __init__(self, status, message):
@@ -102,6 +107,8 @@ class Store:
         self.mcp_oauth = None
         from .observation import Observations
         self.observations = Observations(self)
+        from .progress_guard import ProgressGuard
+        self.progress_guard = ProgressGuard(self)
 
         from .machines import Machines
         self.machines = Machines(self)
@@ -288,7 +295,7 @@ class Store:
                            '这是 endnote 的首次接入测试邮件。有人为这个地址创建了实验提醒。\n\n以后任务完成、失败或满足已选条件时，将向这个地址发送通知。正常心跳不会定时发邮件。\n\n若非你本人操作，可忽略；公开入口限制同一邮箱每天最多 3 次发送尝试。','binding')
         return {'id':task_id,'task_key':task_key,'status':'running','heartbeat_timeout':config['heartbeat_timeout'],'notify_on':config['notify_on']}
 
-    def dashboard(self,token,offset=0,archived=False,status="all",query="",trends=True,task_id=None):
+    def dashboard(self,token,offset=0,archived=False,status="all",query="",trends=True,task_id=None,verified=False):
         if not isinstance(status,str) or status not in {"all","active","running","waiting","queued","outage","succeeded","failed","cancelled","ended"}:raise APIError(400,"invalid status filter")
         text(query,100,"search",empty=True)
         if not isinstance(trends,bool):raise APIError(400,"invalid trend filter")
@@ -305,6 +312,13 @@ class Store:
             scope="FROM tasks t WHERE t.owner IN (SELECT a.id FROM accounts a LEFT JOIN guest_accounts g ON g.id=a.id WHERE recipient_hash(COALESCE(g.recipient,a.email))=?)"
             archive_clause=' AND '+('' if archived else 'NOT ')+"EXISTS (SELECT 1 FROM dashboard_archives d WHERE d.recipient_hash=? AND d.task=t.id)"
             outage_sql="(t.status='running' AND EXISTS (SELECT 1 FROM json_each(t.config,'$.notify_on') WHERE value='heartbeat_timeout') AND ?-t.heartbeat>=json_extract(t.config,'$.heartbeat_timeout'))"
+            assessment_cache={}
+            def guard_state(task_id):
+                if task_id not in assessment_cache:
+                    task_row=c.execute('SELECT * FROM tasks WHERE id=?',(task_id,)).fetchone()
+                    assessment_cache[task_id]=self.progress_guard.view(c,task_row)
+                return assessment_cache[task_id]['state']
+            c.create_function('guard_state',1,guard_state)
             filter_clause='';filter_args=[]
             if status=='outage':filter_clause+=' AND '+outage_sql;filter_args.append(self.clock())
             elif status=='active':filter_clause+=" AND t.status='running' AND NOT "+outage_sql;filter_args.append(self.clock())
@@ -315,6 +329,12 @@ class Store:
                 filter_clause+=" AND COALESCE(json_extract(t.metrics,'$.endnote_queued'),0)!=1"
             elif status=='ended':filter_clause+=" AND t.status IN ('succeeded','failed','cancelled')"
             elif status!='all':filter_clause+=' AND t.status=?';filter_args.append(status)
+            if verified:
+                filter_clause='';filter_args=[]
+                groups={'active':('running','queued','awaiting_verification'),'ended':('succeeded','failed','cancelled'),'outage':('unknown','conflict','unverified')}
+                if status in groups:
+                    values=groups[status];filter_clause=' AND guard_state(t.id) IN ('+','.join('?' for _ in values)+')';filter_args=list(values)
+                elif status!='all':filter_clause=' AND guard_state(t.id)=?';filter_args=[status]
             if query:
                 value='%'+query.replace('\\','\\\\').replace('%','\\%').replace('_','\\_')+'%'
                 filter_clause+=" AND (t.name LIKE ? ESCAPE '\\' OR t.id LIKE ? ESCAPE '\\')";filter_args.extend([value,value])
@@ -339,6 +359,7 @@ class Store:
                             heartbeat_timeout=config['heartbeat_timeout'],runtime_timeout=config['runtime_timeout'],
                             heartbeat_enabled='heartbeat_timeout' in config['notify_on'],rules=config['rules'])
                 item['observation']=self.observations.view(c,row)
+                item['assessment']=self.progress_guard.view(c,row)
                 item['outage']=row['status']=='running' and item['heartbeat_enabled'] and now-row['heartbeat']>=item['heartbeat_timeout']
                 item['notifications']=[dict(x) for x in c.execute('SELECT kind,state,created FROM notices WHERE task=? ORDER BY created DESC,rowid DESC LIMIT 8',(row['id'],))]
                 metric=next((r['metric'] for r in config['rules'] if r['metric'] in metrics),'loss' if 'loss' in metrics else next(iter(metrics),None))
@@ -349,7 +370,10 @@ class Store:
                     values=json.loads(p['metrics'])
                     if metric in values:item['trend'].append({'time':p['created'],'value':values[metric]})
                 result.append(item)
-            return {'tasks':result,'total':total,'offset':offset,'archived':archived,'archived_count':archived_count,'summary':summary,'has_more':offset+len(result)<total,'now':now,'blocked':bool(c.execute('SELECT blocked FROM mail_preferences WHERE recipient_hash=?',(access[0],)).fetchone()[0])}
+            assessment_summary={}
+            for task_row in c.execute('SELECT t.* '+scope+" AND NOT EXISTS (SELECT 1 FROM dashboard_archives d WHERE d.recipient_hash=? AND d.task=t.id)",(access[0],access[0])):
+                state=self.progress_guard.view(c,task_row)['state'];assessment_summary[state]=assessment_summary.get(state,0)+1
+            return {'assessment_summary':assessment_summary,'tasks':result,'total':total,'offset':offset,'archived':archived,'archived_count':archived_count,'summary':summary,'has_more':offset+len(result)<total,'now':now,'blocked':bool(c.execute('SELECT blocked FROM mail_preferences WHERE recipient_hash=?',(access[0],)).fetchone()[0])}
 
     def archive_dashboard_task(self,token,task_id,archived=True):
         if not isinstance(token,str) or not re.fullmatch(r'[A-Za-z0-9_-]{43}',token):raise APIError(404,'dashboard not found')
@@ -377,13 +401,14 @@ class Store:
     def list_tasks(self,key):
         with self.db() as c:
             account,_=self.auth(c,key)
-            return {'tasks':[dict(x) for x in c.execute("SELECT id,name,status,created,heartbeat,finished FROM tasks WHERE owner=? ORDER BY created DESC LIMIT 200",(account['id'],))]}
+            return {'tasks':[dict({k:x[k] for k in ('id','name','status','created','heartbeat','finished')},assessment=self.progress_guard.view(c,x)) for x in c.execute("SELECT * FROM tasks WHERE owner=? ORDER BY created DESC LIMIT 200",(account['id'],))]}
 
     def task_detail(self,key,task_id):
         with self.db() as c:
             account,task=self.auth(c,key,task_id)
             if not account and not c.execute("SELECT 1 FROM guest_accounts WHERE id=?",(task["owner"],)).fetchone(): raise APIError(403,"account key required")
             item={k:task[k] for k in ['id','name','status','created','heartbeat','message','finished']}
+            item['assessment']=self.progress_guard.view(c,task)
             item['metrics']=json.loads(task['metrics']); item['config']=json.loads(task['config']);item['observation']=self.observations.view(c,task)
             item['notifications']=[dict(x) for x in c.execute("SELECT id,kind,state,attempts,created,sent,error FROM notices WHERE task=? ORDER BY created DESC LIMIT 50",(task_id,))]
             item['deferred_notifications']=[dict(x) for x in c.execute("SELECT kind,created FROM deferred WHERE task=? ORDER BY created LIMIT 50",(task_id,))]
@@ -405,7 +430,8 @@ class Store:
         if not isinstance(kind,str) or kind not in {'heartbeat','metric','queued','started','succeeded','failed','cancelled'}: raise APIError(400,"invalid event type")
         message=text(data.get('message',''),2000,'message',empty=True)
         metrics=data.get('metrics',{})
-        if not isinstance(metrics,dict) or len(metrics)>30: raise APIError(400,"invalid metrics")
+        if not isinstance(metrics,dict): raise APIError(400,"invalid metrics")
+        if len(metrics)>MAX_EVENT_METRICS: raise APIError(400,f"at most {MAX_EVENT_METRICS} metrics per event")
         for k,v in metrics.items():
             if not isinstance(k,str) or not NAME.fullmatch(k): raise APIError(400,"invalid metric name")
             number(v,-1e100,1e100,'metric value')
@@ -431,11 +457,12 @@ class Store:
             status=kind if kind in TERMINAL else 'running'
             merged=json.loads(task['metrics']); merged.update(metrics)
             if kind in {'queued','started'}: merged['endnote_queued']=int(kind=='queued')
-            if len(merged)>30: raise APIError(400,"at most 30 distinct metrics per task")
+            if len(set(merged)-INTERNAL_METRICS)>MAX_TASK_METRICS: raise APIError(400,f"at most {MAX_TASK_METRICS} distinct user metrics per task")
             c.execute("UPDATE tasks SET status=?,heartbeat=?,heartbeat_seq=heartbeat_seq+1,message=?,metrics=?,finished=? WHERE id=?",(status,now,message,json.dumps(merged),now if status in TERMINAL else None,task_id))
             if metrics:
                 c.execute('INSERT INTO samples VALUES(?,?,?,?) ON CONFLICT(task,bucket) DO UPDATE SET created=excluded.created,metrics=excluded.metrics',(task_id,int(now//30),now,json.dumps(merged)))
                 c.execute('DELETE FROM samples WHERE task=? AND bucket NOT IN (SELECT bucket FROM samples WHERE task=? ORDER BY bucket DESC LIMIT 120)',(task_id,task_id))
+            self.progress_guard.claim(c,task_id,dict(event_id=event_id,type=kind,metrics=metrics,message=message))
             updated=c.execute("SELECT * FROM tasks WHERE id=?",(task_id,)).fetchone()
             config=json.loads(task['config'])
             if kind in config['notify_on']: self.trigger(c,updated,kind,kind)
@@ -468,6 +495,8 @@ class Store:
         self.wakeup.set()
 
     def trigger(self,c,task,identity,reason):
+        if reason=='succeeded' and c.execute('SELECT 1 FROM guard_contracts WHERE task=?',(task['id'],)).fetchone():
+            if self.progress_guard.view(c,task)['state']!='succeeded': return False
         if c.execute("SELECT 1 FROM triggers WHERE task=? AND reason=?",(task['id'],identity)).fetchone(): return False
         config=json.loads(task['config'])
         recipient=c.execute("SELECT COALESCE(g.recipient,a.email) FROM accounts a LEFT JOIN guest_accounts g ON g.id=a.id WHERE a.id=?",(task['owner'],)).fetchone()[0]
@@ -480,16 +509,18 @@ class Store:
             observation=self.observations.view(c,task) if reason=='heartbeat_timeout' else None
             subject_fields=dict(fields,reason=observation['label'] if observation else REASON_LABELS.get(reason,'指标达标'))
         else: subject_fields=fields
+        if reason=='succeeded' and self.progress_guard.view(c,task)['verification']!='passed':
+            subject_fields=dict(subject_fields,reason='自报未核验',status='未核验')
         subject=Template(template).safe_substitute(subject_fields).replace('\n',' ').replace('\r',' ')[:200]
         body=Template(config['body']).safe_substitute(fields)[:10000]
-        metric_reason=reason
+        metric_reason='上报与独立证据不一致，请查看任务核验记录' if reason=='progress_conflict' else reason
         if reason not in REASON_LABELS:
             parts=reason.split(' ')
             if len(parts)==3:
                 metric,op,threshold=parts
                 operation={'gt':'大于','gte':'大于等于','lt':'小于','lte':'小于等于','eq':'等于'}.get(op,op)
                 metric_reason=f"{metric} {operation} {threshold}（上报值：{json.loads(task['metrics']).get(metric)}）"
-        explanation={'started':'任务已创建，监控已开始。请及时启动或连接实验；这封邮件不代表实验命令已经执行。','succeeded':'实验主动报告成功结束。','failed':'实验主动报告失败（例如命令非零退出或代码异常）。','heartbeat_timeout':f"超过 {config['heartbeat_timeout']:g} 秒未收到新心跳；最后心跳："+time.strftime('%Y-%m-%d %H:%M:%S UTC',time.gmtime(task['heartbeat']))+'。这表示上报失联，可能是进程退出、卡住或网络中断。','runtime_timeout':f"实验运行时长达到设定上限 {config['runtime_timeout']} 秒。"}.get(reason,'上报指标满足设定规则：'+metric_reason+'。')
+        explanation={'progress_conflict':'原上报与独立作业证据不一致；不证明科学不可行，也不会自动重启实验。','started':'任务已创建，监控已开始。请及时启动或连接实验；这封邮件不代表实验命令已经执行。','succeeded':'完成声明已由独立证据核验。' if self.progress_guard.view(c,task)['verification']=='passed' else 'Agent 自报成功，未经独立核验；不证明实验完成或验收通过。','failed':'实验主动报告失败（例如命令非零退出或代码异常）。','heartbeat_timeout':f"超过 {config['heartbeat_timeout']:g} 秒未收到新心跳；最后心跳："+time.strftime('%Y-%m-%d %H:%M:%S UTC',time.gmtime(task['heartbeat']))+'。这表示上报失联，可能是进程退出、卡住或网络中断。','runtime_timeout':f"实验运行时长达到设定上限 {config['runtime_timeout']} 秒。"}.get(reason,'上报指标满足设定规则：'+metric_reason+'。')
         observation=self.observations.view(c,task) if reason=='heartbeat_timeout' else None
         if observation:explanation=self.observations.explanation(observation)
         body='发送原因：'+explanation+'\n\n'+body
@@ -506,7 +537,7 @@ class Store:
             c.execute("INSERT INTO deferred VALUES(?,?,?,?,?,?,?,?)",(incident_id,task['owner'],task['id'],recipient,subject,body,reason,self.clock()))
         finally: c.execute("RELEASE enqueue")
         c.execute("INSERT INTO triggers VALUES(?,?,?)",(task['id'],identity,self.clock()))
-        if reason in {'failed','heartbeat_timeout','runtime_timeout'}:
+        if reason in {'failed','heartbeat_timeout','runtime_timeout','progress_conflict'}:
             self.control.incident(c,task,reason,incident_id)
         return True
 
@@ -547,6 +578,12 @@ class Store:
         with self.db() as c:
             row=c.execute("SELECT * FROM notices WHERE state='pending' AND next_at<=? ORDER BY created LIMIT 1",(self.clock(),)).fetchone()
             if not row: return False
+            if row['kind']=='succeeded' and row['task']:
+                guarded=c.execute('SELECT 1 FROM guard_contracts WHERE task=?',(row['task'],)).fetchone()
+                task=c.execute('SELECT * FROM tasks WHERE id=?',(row['task'],)).fetchone()
+                if guarded and (not task or self.progress_guard.view(c,task)['state']!='succeeded'):
+                    c.execute("UPDATE notices SET state='guard_held' WHERE id=?",(row['id'],))
+                    return True
             if self.blocked(c,row['recipient']):
                 c.execute("UPDATE notices SET state='blocked',body='' WHERE id=?",(row['id'],))
                 return True
