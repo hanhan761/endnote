@@ -295,7 +295,7 @@ class Store:
                            '这是 endnote 的首次接入测试邮件。有人为这个地址创建了实验提醒。\n\n以后任务完成、失败或满足已选条件时，将向这个地址发送通知。正常心跳不会定时发邮件。\n\n若非你本人操作，可忽略；公开入口限制同一邮箱每天最多 3 次发送尝试。','binding')
         return {'id':task_id,'task_key':task_key,'status':'running','heartbeat_timeout':config['heartbeat_timeout'],'notify_on':config['notify_on']}
 
-    def dashboard(self,token,offset=0,archived=False,status="all",query="",trends=True,task_id=None,verified=False):
+    def dashboard(self,token,offset=0,archived=False,status="all",query="",trends=True,task_id=None,verified=False,display=False):
         if not isinstance(status,str) or status not in {"all","active","running","waiting","queued","outage","succeeded","failed","cancelled","ended"}:raise APIError(400,"invalid status filter")
         text(query,100,"search",empty=True)
         if not isinstance(trends,bool):raise APIError(400,"invalid trend filter")
@@ -319,6 +319,15 @@ class Store:
                     assessment_cache[task_id]=self.progress_guard.view(c,task_row)
                 return assessment_cache[task_id]['state']
             c.create_function('guard_state',1,guard_state)
+            display_cache={}
+            def display_state(task_id):
+                if task_id not in display_cache:
+                    from .presentation import task_display
+                    row=c.execute('SELECT * FROM tasks WHERE id=?',(task_id,)).fetchone()
+                    guard_state(task_id)
+                    display_cache[task_id]=task_display(row,assessment_cache[task_id],self.clock())
+                return display_cache[task_id]['state']
+            c.create_function('display_state',1,display_state)
             filter_clause='';filter_args=[]
             if status=='outage':filter_clause+=' AND '+outage_sql;filter_args.append(self.clock())
             elif status=='active':filter_clause+=" AND t.status='running' AND NOT "+outage_sql;filter_args.append(self.clock())
@@ -335,6 +344,12 @@ class Store:
                 if status in groups:
                     values=groups[status];filter_clause=' AND guard_state(t.id) IN ('+','.join('?' for _ in values)+')';filter_args=list(values)
                 elif status!='all':filter_clause=' AND guard_state(t.id)=?';filter_args=[status]
+            if display:
+                filter_clause='';filter_args=[]
+                groups={'active':('running','waiting','queued','awaiting_verification'),'ended':('succeeded','failed','cancelled'),'outage':('outage','unknown','conflict','failed')}
+                if status in groups:
+                    values=groups[status];filter_clause=' AND display_state(t.id) IN ('+','.join('?' for _ in values)+')';filter_args=list(values)
+                elif status!='all':filter_clause=' AND display_state(t.id)=?';filter_args=[status]
             if query:
                 value='%'+query.replace('\\','\\\\').replace('%','\\%').replace('_','\\_')+'%'
                 filter_clause+=" AND (t.name LIKE ? ESCAPE '\\' OR t.id LIKE ? ESCAPE '\\')";filter_args.extend([value,value])
@@ -360,6 +375,7 @@ class Store:
                             heartbeat_enabled='heartbeat_timeout' in config['notify_on'],rules=config['rules'])
                 item['observation']=self.observations.view(c,row)
                 item['assessment']=self.progress_guard.view(c,row)
+                display_state(row['id']);item['display']=display_cache[row['id']]
                 item['outage']=row['status']=='running' and item['heartbeat_enabled'] and now-row['heartbeat']>=item['heartbeat_timeout']
                 item['notifications']=[dict(x) for x in c.execute('SELECT kind,state,created FROM notices WHERE task=? ORDER BY created DESC,rowid DESC LIMIT 8',(row['id'],))]
                 metric=next((r['metric'] for r in config['rules'] if r['metric'] in metrics),'loss' if 'loss' in metrics else next(iter(metrics),None))
@@ -370,10 +386,11 @@ class Store:
                     values=json.loads(p['metrics'])
                     if metric in values:item['trend'].append({'time':p['created'],'value':values[metric]})
                 result.append(item)
-            assessment_summary={}
+            assessment_summary={};display_summary={}
             for task_row in c.execute('SELECT t.* '+scope+" AND NOT EXISTS (SELECT 1 FROM dashboard_archives d WHERE d.recipient_hash=? AND d.task=t.id)",(access[0],access[0])):
-                state=self.progress_guard.view(c,task_row)['state'];assessment_summary[state]=assessment_summary.get(state,0)+1
-            return {'assessment_summary':assessment_summary,'tasks':result,'total':total,'offset':offset,'archived':archived,'archived_count':archived_count,'summary':summary,'has_more':offset+len(result)<total,'now':now,'blocked':bool(c.execute('SELECT blocked FROM mail_preferences WHERE recipient_hash=?',(access[0],)).fetchone()[0])}
+                state=guard_state(task_row['id']);assessment_summary[state]=assessment_summary.get(state,0)+1
+                shown=display_state(task_row['id']);display_summary[shown]=display_summary.get(shown,0)+1
+            return {'display_summary':display_summary,'assessment_summary':assessment_summary,'tasks':result,'total':total,'offset':offset,'archived':archived,'archived_count':archived_count,'summary':summary,'has_more':offset+len(result)<total,'now':now,'blocked':bool(c.execute('SELECT blocked FROM mail_preferences WHERE recipient_hash=?',(access[0],)).fetchone()[0])}
 
     def archive_dashboard_task(self,token,task_id,archived=True):
         if not isinstance(token,str) or not re.fullmatch(r'[A-Za-z0-9_-]{43}',token):raise APIError(404,'dashboard not found')

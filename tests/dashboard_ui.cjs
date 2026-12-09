@@ -234,7 +234,7 @@ test("progress uses independently verified counts, never reporter percentages",a
   app.tasks[0].metrics={progress_percent:100};app.tasks[0].assessment={state:'running',label:'已核实运行',execution:'running',verification:'pending',progress:{current,total,accepted:0,unit:'数值回执',sampled_at:1700000000}};app.intervals[0].fn();await settle();assert.equal(Number(progressTrack(app).attributes['aria-valuenow']),100*current/total);
  }
  delete app.tasks[0].assessment;app.tasks[0].status='succeeded';app.intervals[0].fn();await settle();assert.equal(progressFor(app).children.length,1);
- assert.ok(html.includes('>任务进度</th>'));
+ assert.ok(html.includes('>进度 / 核验</th>'));
 });
 test("unknown progress never derives completion from health, time, loss or unrelated counts",async()=>{
  const app=setup();await settle();
@@ -247,3 +247,6 @@ test("stale evidence retains a labelled historical value, not a live success",as
  const app=setup();await settle();app.tasks[0].metrics={progress_percent:100};app.tasks[0].assessment={state:'unknown',label:'证据过期，状态未知',execution:'unknown',verification:'stale',progress:{current:3,total:10,accepted:0,unit:'数值回执',sampled_at:1700000000,historical:true}};app.intervals[0].fn();await settle();assert.equal(progressTrack(app).attributes['aria-valuenow'],'30');assert.ok(progressFor(app).title.includes('证据已过期'));assert.ok(text(rowFor(app)).includes('状态未知'));
 });
 test("known progress uses CSP-safe geometry",async()=>{const app=setup();await settle();app.tasks[0].assessment={state:'running',label:'已核实运行',execution:'running',verification:'pending',progress:{current:11,total:21,accepted:0,unit:'回执',sampled_at:1700000000}};app.intervals[0].fn();await settle();const track=progressTrack(app),fill=track.children[0];assert.equal(track.tag,'svg');assert.equal(fill.tag,'rect');assert.equal(Number(fill.attributes.width),1100/21);assert.equal(fill.attributes.style,undefined);});
+
+test("unenrolled tasks preserve reported failure, outage and queue instead of all becoming unverified",async()=>{const app=setup();await settle();const task=app.tasks[0];task.assessment={state:'unverified',label:'上报未核验',progress:null,execution:'unknown',verification:'unverified'};for(const [status,outage,metrics,label] of [['failed',false,{},'上报失败'],['running',true,{},'上报失联'],['running',false,{endnote_queued:1},'上报排队']]){task.status=status;task.outage=outage;task.metrics=metrics;app.intervals[0].fn();await settle();assert.ok(text(rowFor(app)).includes(label));assert.ok(!text(rowFor(app)).includes('执行：未知'));}});
+test("reported full counters remain labelled text, never an acceptance bar",async()=>{const app=setup();await settle();app.tasks[0].assessment={state:'unverified',progress:null};app.tasks[0].metrics={current:114,total:114,progress_percent:100};app.intervals[0].fn();await settle();assert.equal(progressFor(app).children.length,1);assert.ok(text(progressFor(app)).includes('计数上报 114 / 114'));assert.ok(!text(progressFor(app)).includes('100%'));});

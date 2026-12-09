@@ -188,7 +188,7 @@ class Handler(BaseHTTPRequestHandler):
                 options=parse_qs(urlsplit(self.path).query)
                 trend_filter=options.get('trends',['1'])[0]
                 if trend_filter not in {'0','1'}:raise APIError(400,'invalid trend filter')
-                return self.reply(200,self.server.store.machines.dashboard(dashboard.group(1),int(raw_offset),archive_filter=='1',options.get('status',['all'])[0],options.get('q',[''])[0],trend_filter=='1',options.get('task',[None])[0],options.get('verified',['0'])[0]=='1'))
+                return self.reply(200,self.server.store.machines.dashboard(dashboard.group(1),int(raw_offset),archive_filter=='1',options.get('status',['all'])[0],options.get('q',[''])[0],trend_filter=='1',options.get('task',[None])[0],options.get('verified',['0'])[0]=='1',options.get('display',['0'])[0]=='1'))
             if dashboard_page and self.command in {'GET','HEAD'}:return self.reply(200,(STATIC/'dashboard.html').read_bytes(),'text/html; charset=utf-8')
             auth=self.headers.get("Authorization","")
             key=auth[7:] if auth.startswith("Bearer ") else ""

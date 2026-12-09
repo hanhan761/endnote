@@ -13,7 +13,7 @@
 ## 接口与可信边界
 
 - 原 /v1/tasks/{id}/events 不变，status 是原上报声明。新增独立 assessment，GET /v1/tasks/{id}/assessment 返回含最近 50 条审计的可信视图；任务详情、列表、MCP 及控制台也返回 assessment。
-- 看板请求 verified=1 时按核验状态筛选，assessment_summary 同口径；旧调用方的原 status 筛选保持兼容。unverified/conflict/unknown 进入“待核实”，awaiting_verification 进入待办，而不是执行失败。
+- 日常看板请求 display=1，以 display/display_summary 分开展示上报的运行、排队、失败、结束和失联；未登记不再覆盖这些分类。独立证据冲突或过期仍优先显示。assessment/assessment_summary 保持严格；verified=1 继续提供独立结论筛选。详见 DASHBOARD_PROGRESS.md。
 - POST /v1/tasks/{id}/verification 仅接受独立、单任务验证凭据。任务和账号上报凭据均不能签发证明。不存在公开契约登记、任意代码或 URL 抓取接口。
 - 可信运维在服务本地调用 ProgressGuard.enroll(task_id, contract)，将返回的 verification_key 直接存入独立凭据文件（0600），不能打印、提交或交给执行 Agent。契约和来源配置由可信运维控制，不能由被监控的生产者修改。
 - 契约恰含 version=1、attempt、source_id、kind（experiment/archive）、unit、total、code_sha256、config_sha256、rules_sha256、freshness_seconds。后三个 SHA256 由原批准任务的代码、配置、验收规则实际计算；默认 freshness_seconds=180。分母和原验收规则不变，新尝试新 task。
